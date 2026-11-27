@@ -1,9 +1,13 @@
 //! A pure-Rust reimplementation of MiniSat 2.2, written for learning and research.
 //!
-//! Phase 1 provides the core types, a DIMACS parser, a MiniSat-shaped [`Solver`] API
-//! backed by a naive DPLL ([`reference`]), and a model checker ([`check`]).
+//! Phase 1 provides the core types, a DIMACS parser, a naive DPLL kept as the
+//! oracle ([`reference`]), and a model checker ([`check`]).
+//! Phase 2 gives the MiniSat-shaped [`Solver`] its own engine: a clause arena
+//! ([`clause`]), two-watched-literal unit propagation, a trail with decision levels,
+//! and chronological-backtracking DPLL.
 
 pub mod check;
+pub mod clause;
 pub mod dimacs;
 pub mod reference;
 pub mod solver;

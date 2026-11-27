@@ -46,10 +46,64 @@ fn x_and_not_x_is_unsat() {
     let mut s = Solver::new();
     let x = s.new_var();
     assert!(s.add_clause(&[x.pos_lit()]));
-    // MiniSat 2.2 would return false here via top-level propagation; phase 1
-    // only detects the conflict in `solve`.
-    s.add_clause(&[x.neg_lit()]);
+    // As MiniSat 2.2: `¬x` is false at level 0, so the clause becomes empty and
+    // `add_clause` reports UNSAT at once.
+    assert!(!s.add_clause(&[x.neg_lit()]));
+    assert!(!s.okay());
     assert_eq!(s.solve(), SolveResult::Unsat);
+    assert_eq!(s.stats().conflicts, 0);
+}
+
+#[test]
+fn unit_conflict_through_propagation_in_add_clause() {
+    // (¬x1 ∨ x2), (¬x1 ∨ ¬x2): adding the unit x1 implies x2 through the first
+    // clause, which falsifies the second. `add_clause` must see this at once.
+    let mut s = Solver::new();
+    for _ in 0..2 {
+        s.new_var();
+    }
+    assert!(s.add_clause(&[l(-1), l(2)]));
+    assert!(s.add_clause(&[l(-1), l(-2)]));
+    assert!(!s.add_clause(&[l(1)]));
+    assert!(!s.okay());
+    assert_eq!(s.solve(), SolveResult::Unsat);
+    assert_eq!(s.stats().conflicts, 0, "level-0 conflicts in add_clause are not counted");
+}
+
+#[test]
+fn solver_is_reusable_after_solve() {
+    let mut s = Solver::new();
+    for _ in 0..3 {
+        s.new_var();
+    }
+    assert!(s.add_clause(&[l(1), l(2), l(3)]));
+    assert!(s.add_clause(&[l(-1), l(2)]));
+    assert_eq!(s.solve(), SolveResult::Sat);
+    // Lowest variable false first: x1 = F, x2 = F forces x3.
+    assert_eq!(s.model(), &[LBool::False, LBool::False, LBool::True]);
+
+    // Back at level 0: more clauses can be added, including units, and a new
+    // variable can be created.
+    assert!(s.add_clause(&[l(-3)]));
+    let x4 = s.new_var();
+    assert!(s.add_clause(&[x4.neg_lit(), l(1)]));
+    assert_eq!(s.solve(), SolveResult::Sat);
+    assert_eq!(s.model(), &[LBool::False, LBool::True, LBool::False, LBool::False]);
+    let m: Vec<bool> = s.model().iter().map(|&v| v == LBool::True).collect();
+    let cnf = parse_str("p cnf 4 4\n1 2 3 0\n-1 2 0\n-3 0\n-4 1 0\n").unwrap();
+    assert_eq!(check_model(&cnf, &m), Ok(()));
+
+    // Solve twice with nothing new: same answer.
+    assert_eq!(s.solve(), SolveResult::Sat);
+    assert_eq!(s.model(), &[LBool::False, LBool::True, LBool::False, LBool::False]);
+
+    // Now make it UNSAT through search (no unit clauses): x2 must be true, and
+    // (¬x2 ∨ x4), (¬x4 ∨ ¬x2) contradict it.
+    assert!(s.add_clause(&[l(-2), l(4)]));
+    assert!(s.add_clause(&[l(-4), l(-2)]));
+    assert_eq!(s.solve(), SolveResult::Unsat);
+    assert!(s.model().is_empty());
+    assert!(!s.add_clause(&[l(1), l(2)]), "UNSAT is sticky");
 }
 
 #[test]
@@ -84,7 +138,9 @@ fn duplicates_and_tautologies_are_normalised() {
     assert!(s.add_clause(&[l(1), l(1), l(1)]));
     assert!(s.add_clause(&[l(2), l(-2), l(3)])); // tautology, dropped
     assert!(s.add_clause(&[l(-1), l(-3), l(-3)]));
-    assert_eq!(s.num_clauses(), 2);
+    // As MiniSat's nClauses(): `x1` is a level-0 unit, and `¬x1 ∨ ¬x3` loses the
+    // literal ¬x1 (false at level 0) and becomes the unit ¬x3. Nothing is stored.
+    assert_eq!(s.num_clauses(), 0);
     assert_eq!(s.solve(), SolveResult::Sat);
     assert_eq!(s.model(), &[LBool::True, LBool::False, LBool::False]);
 }

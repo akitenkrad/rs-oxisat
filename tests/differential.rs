@@ -1,11 +1,18 @@
 //! Differential testing on random 3-SAT near the phase transition
 //! (clauses = round(4.26 * vars)): our `Solver`, `reference::solve` and splr
 //! must agree on SAT/UNSAT, and every SAT model must pass `check_model`.
+//!
+//! `Solver` and `reference` also branch identically (lowest unassigned variable,
+//! `false` first, chronological backtracking), so their search trees must match:
+//! the same number of conflicts on every instance, the same number of decisions
+//! on UNSAT instances, and at least as many decisions for `Solver` on SAT ones
+//! (the reference stops once every clause is satisfied, `Solver` once every
+//! variable is assigned).
 
 mod common;
 
 use common::{SplitMix64, bool_model, load, random_3sat};
-use minisat_rs::{Cnf, SolveResult, check_model, reference};
+use minisat_rs::{Cnf, SolveResult, Stats, check_model, reference};
 use splr::{Certificate, SolverError};
 
 /// Base seed; instance `i` uses seed `BASE_SEED + i`, so every instance is
@@ -51,11 +58,26 @@ fn check_instance(index: u64) -> bool {
         assert!(solver.model().is_empty(), "{ctx}: UNSAT must leave no model");
     }
 
-    let reference_model = reference::solve(&cnf);
+    let mut ref_stats = Stats::default();
+    let reference_model = reference::solve_with_stats(&cnf, &mut ref_stats);
     if let Some(m) = &reference_model {
         assert_eq!(check_model(&cnf, m), Ok(()), "{ctx}: reference model");
     }
     assert_eq!(ours_sat, reference_model.is_some(), "{ctx}: Solver vs reference");
+
+    // Exactness: identical search trees.
+    let stats = solver.stats();
+    assert_eq!(stats.conflicts, ref_stats.conflicts, "{ctx}: conflicts, Solver vs reference");
+    if ours_sat {
+        assert!(
+            stats.decisions >= ref_stats.decisions,
+            "{ctx}: SAT decisions, Solver {} < reference {}",
+            stats.decisions,
+            ref_stats.decisions
+        );
+    } else {
+        assert_eq!(stats.decisions, ref_stats.decisions, "{ctx}: UNSAT decisions, Solver vs reference");
+    }
 
     assert_eq!(ours_sat, splr_is_sat(&cnf), "{ctx}: Solver vs splr");
     ours_sat

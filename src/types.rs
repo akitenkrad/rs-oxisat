@@ -44,7 +44,11 @@ impl fmt::Display for Var {
 }
 
 /// A literal: a variable or its negation, encoded as `var * 2 + sign`.
+///
+/// `#[repr(transparent)]` lets the clause arena ([`crate::clause`]) view its `u32`
+/// words as `[Lit]` without copying.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
 pub struct Lit(pub u32);
 
 impl Lit {
