@@ -1,12 +1,13 @@
-//! Compares unit-propagation speed of the reference DPLL (clause rescanning) and
-//! `Solver` (two watched literals) on every `.cnf` file in a directory.
+//! Compares the reference DPLL (clause rescanning) with `Solver` on every `.cnf`
+//! file in a directory.
 //!
 //! usage: cargo run --release --example propagation_bench -- <dir>
 //!
 //! Each file is parsed once; the timed region is `reference::solve_with_stats` for
 //! the reference, and `Solver` construction + `add_clause` + `solve` for `Solver`.
-//! Both solve the same search tree, which is also checked here (conflicts equal;
-//! decisions equal on UNSAT, `Solver >= reference` on SAT).
+//! The verdicts must agree and every `Solver` model must pass `check_model`.
+//! Since phase 3 `Solver` is CDCL, so the two search trees differ and are no
+//! longer compared. For sets where the reference is too slow, use `cdcl_bench`.
 
 use std::fs::File;
 use std::path::PathBuf;
@@ -22,6 +23,8 @@ struct Totals {
     decisions: u64,
     conflicts: u64,
     propagations: u64,
+    learnts: u64,
+    learnt_literals: u64,
 }
 
 impl Totals {
@@ -30,6 +33,8 @@ impl Totals {
         self.decisions += s.decisions;
         self.conflicts += s.conflicts;
         self.propagations += s.propagations;
+        self.learnts += s.learnts;
+        self.learnt_literals += s.learnt_literals;
     }
 
     fn ns_per_prop(&self) -> f64 {
@@ -112,31 +117,22 @@ fn main() -> ExitCode {
         } else {
             unsat += 1;
         }
-        let decisions_ok = if ours_sat {
-            stats.decisions >= ref_stats.decisions
-        } else {
-            stats.decisions == ref_stats.decisions
-        };
-        if stats.conflicts != ref_stats.conflicts || !decisions_ok {
-            mismatches.push(format!(
-                "{name}: search tree differs (conflicts {} vs {}, decisions {} vs {})",
-                stats.conflicts, ref_stats.conflicts, stats.decisions, ref_stats.decisions
-            ));
-        }
     }
 
     println!("{dir}: {} files ({sat} SAT, {unsat} UNSAT)", files.len());
     println!();
-    println!("| solver | total time (ms) | decisions | conflicts | propagations | ns/propagation |");
-    println!("|---|---:|---:|---:|---:|---:|");
-    for (name, t) in [("reference (rescan)", &reference_totals), ("Solver (2WL)", &solver_totals)] {
+    println!("| solver | total time (ms) | decisions | conflicts | propagations | ns/propagation | learnts | learnt literals |");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|");
+    for (name, t) in [("reference (DPLL, rescan)", &reference_totals), ("Solver (CDCL, 2WL)", &solver_totals)] {
         println!(
-            "| {name} | {:.1} | {} | {} | {} | {:.1} |",
+            "| {name} | {:.1} | {} | {} | {} | {:.1} | {} | {} |",
             t.time.as_secs_f64() * 1e3,
             t.decisions,
             t.conflicts,
             t.propagations,
-            t.ns_per_prop()
+            t.ns_per_prop(),
+            t.learnts,
+            t.learnt_literals
         );
     }
     println!();
@@ -144,7 +140,7 @@ fn main() -> ExitCode {
         "speed-up (total time, reference / Solver): {:.1}x",
         reference_totals.time.as_secs_f64() / solver_totals.time.as_secs_f64()
     );
-    println!("search-tree check: {} mismatches", mismatches.len());
+    println!("verdict/model check: {} mismatches", mismatches.len());
     for m in &mismatches {
         println!("  {m}");
     }

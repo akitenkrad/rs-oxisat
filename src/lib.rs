@@ -5,6 +5,8 @@
 //! Phase 2 gives the MiniSat-shaped [`Solver`] its own engine: a clause arena
 //! ([`clause`]), two-watched-literal unit propagation, a trail with decision levels,
 //! and chronological-backtracking DPLL.
+//! Phase 3 makes the search CDCL: first-UIP clause learning and non-chronological
+//! backjumping, ported from MiniSat 2.2's `analyze` and `search`.
 
 pub mod check;
 pub mod clause;

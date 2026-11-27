@@ -1,19 +1,19 @@
 //! The solver API, shaped like MiniSat 2.2's `Solver` so that later phases can
 //! replace the internals without changing callers.
 //!
-//! Phase 2 engine:
+//! Phase 3 engine:
 //! - clauses live in a flat arena ([`ClauseAllocator`]);
 //! - unit propagation uses two watched literals with blockers, a faithful port of
 //!   MiniSat 2.2's `Solver::propagate`;
 //! - assignments are kept on a trail split into decision levels (`trail_lim`);
-//! - search is still plain DPLL: lowest-index unassigned variable, `false` first,
-//!   chronological backtracking that flips the most recent unflipped decision.
-//!   No learning, no backjumping, no VSIDS yet.
+//! - search is CDCL: every conflict is analysed into a first-UIP learnt clause
+//!   (a port of MiniSat 2.2's `Solver::analyze` without clause minimisation), the
+//!   solver backjumps non-chronologically to the clause's asserting level, and the
+//!   learnt clause is stored and asserts its UIP literal.
 //!
-//! Because branching is the same as [`crate::reference`] and unit propagation
-//! reaches the same fixpoint in any order, the two explore the same search tree:
-//! `stats.conflicts` agree on every instance, and `stats.decisions` agree on UNSAT
-//! instances (`tests/differential.rs` checks this).
+//! Not yet: VSIDS (branching is still the lowest-index unassigned variable, `false`
+//! first, MiniSat's default polarity), restarts, phase saving, learnt-clause
+//! minimisation and learnt-clause deletion. Learnt clauses are kept forever.
 
 use crate::clause::{CRef, ClauseAllocator};
 use crate::types::{LBool, Lit, Var};
@@ -31,13 +31,15 @@ pub enum SolveResult {
 /// the differences are noted per field.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
-    /// Number of branching decisions. A flipped (second) branch is not a decision,
-    /// in both solvers.
+    /// Number of branching decisions. In [`crate::reference`] a flipped (second)
+    /// branch is not a decision; [`Solver`] has no flipped branches (a literal
+    /// asserted by a learnt clause is an implication, not a decision).
     pub decisions: u64,
     /// Unit-propagation work.
     ///
     /// - [`Solver`]: as MiniSat, the number of literals dequeued from the trail by
-    ///   `propagate`. This includes decision and flipped literals and level-0 units,
+    ///   `propagate`. This includes decision literals, literals asserted by learnt
+    ///   clauses and level-0 units,
     ///   and excludes literals still queued when a conflict stops propagation.
     /// - [`crate::reference`]: the number of literals assigned by unit propagation
     ///   (implied literals only, counted when assigned).
@@ -50,6 +52,15 @@ pub struct Stats {
     /// [`Solver::add_clause`] (MiniSat does not either); [`crate::reference`], which
     /// has no `add_clause`, counts it when it meets it in search.
     pub conflicts: u64,
+    /// [`Solver`] only: number of learnt clauses produced by conflict analysis,
+    /// **including** learnt units (which are not stored in the clause database but
+    /// assigned at level 0). Learnt clauses are never deleted in this phase, so this
+    /// is also the number of learnt clauses kept. Always 0 for [`crate::reference`].
+    pub learnts: u64,
+    /// [`Solver`] only: total number of literals over all learnt clauses, units
+    /// included (MiniSat's `tot_literals`; without minimisation, MiniSat's
+    /// `max_literals` would be the same). Always 0 for [`crate::reference`].
+    pub learnt_literals: u64,
 }
 
 /// An entry of a watch list: the clause, plus a "blocker" literal of that clause.
@@ -90,6 +101,12 @@ pub struct Solver {
     ca: ClauseAllocator,
     /// Problem clauses (size ≥ 2) attached to the watch lists.
     clauses: Vec<CRef>,
+    /// Learnt clauses (size ≥ 2) attached to the watch lists. Never deleted in this phase.
+    learnts: Vec<CRef>,
+    /// Learnt unit clauses, in the order they were learnt. They are assigned at
+    /// level 0 and not stored in the arena; kept so that [`Solver::learnt_clauses`]
+    /// can report them.
+    learnt_units: Vec<Lit>,
     /// Indexed by `Lit::index()`; see the convention above.
     watches: Vec<Vec<Watcher>>,
 
@@ -98,17 +115,25 @@ pub struct Solver {
     assigns: Vec<LBool>,
     /// Decision level at which each assigned variable was assigned.
     level: Vec<u32>,
-    /// The clause that implied each variable (`None` for decisions, flips and
-    /// level-0 units). Unused by the DPLL search; phase 3's conflict analysis needs it.
+    /// The clause that implied each variable (`None` for decisions and level-0 units).
+    ///
+    /// Invariant used by [`Solver::analyze`]: if `reason[v] == Some(cr)` then
+    /// `ca.lits(cr)[0]` is the literal of `v` that was implied. `propagate` enqueues
+    /// `c[0]` only, and `search` enqueues `learnt[0]` with the learnt clause as reason.
+    /// While `v` stays assigned nothing moves that literal: `propagate` only swaps
+    /// `c[0]` and `c[1]` when `c[0]` is the literal just made false, which cannot be
+    /// the (true) implied literal.
     reason: Vec<Option<CRef>>,
     /// Assigned literals in assignment order.
     trail: Vec<Lit>,
     /// `trail_lim[d]` is the trail length when decision level `d + 1` began.
     trail_lim: Vec<usize>,
-    /// `flipped[d]`: whether decision level `d + 1` is already the second branch.
-    flipped: Vec<bool>,
     /// Head of the propagation queue: `trail[qhead..]` are not yet propagated.
     qhead: usize,
+
+    // Conflict analysis.
+    /// Per-variable mark used by `analyze`; all `false` between calls.
+    seen: Vec<bool>,
 }
 
 impl Default for Solver {
@@ -131,14 +156,16 @@ impl Solver {
             stats: Stats::default(),
             ca: ClauseAllocator::new(),
             clauses: Vec::new(),
+            learnts: Vec::new(),
+            learnt_units: Vec::new(),
             watches: Vec::new(),
             assigns: Vec::new(),
             level: Vec::new(),
             reason: Vec::new(),
             trail: Vec::new(),
             trail_lim: Vec::new(),
-            flipped: Vec::new(),
             qhead: 0,
+            seen: Vec::new(),
         }
     }
 
@@ -149,6 +176,7 @@ impl Solver {
         self.assigns.push(LBool::Undef);
         self.level.push(0);
         self.reason.push(None);
+        self.seen.push(false);
         self.watches.push(Vec::new()); // positive literal
         self.watches.push(Vec::new()); // negative literal
         v
@@ -250,6 +278,23 @@ impl Solver {
         &self.stats
     }
 
+    /// Number of stored learnt clauses of size ≥ 2 (MiniSat's `nLearnts()`).
+    /// Learnt units are not stored as clauses; see [`Solver::learnt_clauses`].
+    pub fn num_learnts(&self) -> usize {
+        self.learnts.len()
+    }
+
+    /// Every clause learnt so far, read-only: first the stored learnt clauses
+    /// (size ≥ 2, in learning order), then the learnt units (as one-literal slices,
+    /// in learning order). The literal order inside a stored clause is whatever
+    /// propagation has left it in.
+    pub fn learnt_clauses(&self) -> impl Iterator<Item = &[Lit]> + '_ {
+        self.learnts
+            .iter()
+            .map(|&cr| self.ca.lits(cr))
+            .chain(self.learnt_units.iter().map(std::slice::from_ref))
+    }
+
     // ---------------------------------------------------------------------
     // Internals
 
@@ -263,9 +308,8 @@ impl Solver {
         self.trail_lim.len()
     }
 
-    fn new_decision_level(&mut self, flipped: bool) {
+    fn new_decision_level(&mut self) {
         self.trail_lim.push(self.trail.len());
-        self.flipped.push(flipped);
     }
 
     #[inline]
@@ -301,7 +345,6 @@ impl Solver {
         self.trail.truncate(lim);
         self.qhead = lim;
         self.trail_lim.truncate(level);
-        self.flipped.truncate(level);
     }
 
     /// Propagates all enqueued facts. Returns the conflicting clause, if any.
@@ -388,38 +431,136 @@ impl Solver {
         confl
     }
 
-    /// Iterative DPLL with chronological backtracking. Leaves the trail in place
-    /// (the caller cancels to level 0); fills `model` on SAT.
+    /// First-UIP conflict analysis: a line-by-line port of MiniSat 2.2's
+    /// `Solver::analyze` without the clause-minimisation (`ccmin`) step.
+    ///
+    /// Returns the learnt clause and the backjump level. `learnt[0]` is the
+    /// asserting literal (the negation of the first UIP), the only literal at the
+    /// current decision level. If the clause has two or more literals, `learnt[1]`
+    /// has the highest decision level among `learnt[1..]` and that level is the
+    /// backjump level, so that after `cancel_until` the clause can be watched on
+    /// `learnt[0]` (unassigned) and `learnt[1]` (the last literal to become
+    /// unassigned on a later backjump). A unit clause backjumps to level 0.
+    ///
+    /// Relies on the invariant documented on `reason`: the implied literal of a
+    /// reason clause is at position 0, so it is skipped (`j` starts at 1) once `p`
+    /// is defined.
+    fn analyze(&mut self, confl: CRef) -> (Vec<Lit>, usize) {
+        let current = self.decision_level();
+        debug_assert!(current > 0);
+        let mut path_c = 0usize;
+        let mut p: Option<Lit> = None;
+        let mut out_learnt: Vec<Lit> = vec![Lit(0)]; // (leave room for the asserting literal)
+        let mut index = self.trail.len();
+        let mut confl = Some(confl);
+
+        loop {
+            let cr = confl.expect("analyze: a literal at the current level other than the UIP has no reason");
+            let c = self.ca.lits(cr);
+            debug_assert!(p.is_none_or(|p| c[0] == p), "reason clause must have its implied literal at c[0]");
+            let start = if p.is_none() { 0 } else { 1 };
+            for &q in &c[start..] {
+                let v = q.var().index();
+                if !self.seen[v] && self.level[v] > 0 {
+                    self.seen[v] = true;
+                    if self.level[v] as usize >= current {
+                        path_c += 1;
+                    } else {
+                        out_learnt.push(q);
+                    }
+                }
+            }
+
+            // Select the next literal to look at.
+            loop {
+                index -= 1;
+                if self.seen[self.trail[index].var().index()] {
+                    break;
+                }
+            }
+            let lit = self.trail[index];
+            p = Some(lit);
+            confl = self.reason[lit.var().index()];
+            self.seen[lit.var().index()] = false;
+            path_c -= 1;
+            if path_c == 0 {
+                break;
+            }
+        }
+        out_learnt[0] = !p.expect("analyze visits at least one literal");
+
+        // Find the correct backtrack level.
+        let bt_level = if out_learnt.len() == 1 {
+            0
+        } else {
+            let mut max_i = 1;
+            for i in 2..out_learnt.len() {
+                if self.level[out_learnt[i].var().index()] > self.level[out_learnt[max_i].var().index()] {
+                    max_i = i;
+                }
+            }
+            // Swap-in this literal at index 1.
+            out_learnt.swap(1, max_i);
+            self.level[out_learnt[1].var().index()] as usize
+        };
+
+        // `analyze_toclear`: without minimisation it is `out_learnt` itself.
+        for l in &out_learnt {
+            self.seen[l.var().index()] = false;
+        }
+        debug_assert!(self.seen.iter().all(|&b| !b));
+
+        debug_assert!(
+            out_learnt.iter().all(|&l| self.value(l) == LBool::False),
+            "learnt clause must be falsified"
+        );
+        debug_assert_eq!(
+            out_learnt.iter().filter(|l| self.level[l.var().index()] as usize == current).count(),
+            1,
+            "exactly one literal at the current level"
+        );
+        debug_assert_eq!(self.level[out_learnt[0].var().index()] as usize, current);
+        debug_assert!(bt_level < current);
+
+        (out_learnt, bt_level)
+    }
+
+    /// CDCL search: MiniSat 2.2's `Solver::search` loop without restarts,
+    /// learnt-clause reduction or top-level simplification. Leaves the trail in
+    /// place (the caller cancels to level 0); fills `model` on SAT.
     fn search(&mut self) -> SolveResult {
         debug_assert_eq!(self.decision_level(), 0);
         loop {
-            if self.propagate().is_some() {
+            if let Some(confl) = self.propagate() {
+                // CONFLICT
                 self.stats.conflicts += 1;
-                // Undo levels until one whose other branch is untried, then flip it.
-                loop {
-                    let lvl = self.decision_level();
-                    if lvl == 0 {
-                        return SolveResult::Unsat;
-                    }
-                    let decision = self.trail[self.trail_lim[lvl - 1]];
-                    let was_flipped = self.flipped[lvl - 1];
-                    self.cancel_until(lvl - 1);
-                    if !was_flipped {
-                        self.new_decision_level(true);
-                        self.unchecked_enqueue(!decision, None);
-                        break;
-                    }
+                if self.decision_level() == 0 {
+                    return SolveResult::Unsat;
+                }
+                let (learnt, bt_level) = self.analyze(confl);
+                self.cancel_until(bt_level);
+                self.stats.learnts += 1;
+                self.stats.learnt_literals += learnt.len() as u64;
+                if learnt.len() == 1 {
+                    self.learnt_units.push(learnt[0]);
+                    self.unchecked_enqueue(learnt[0], None);
+                } else {
+                    let cr = self.ca.alloc(&learnt, true);
+                    self.learnts.push(cr);
+                    self.attach_clause(cr);
+                    self.unchecked_enqueue(learnt[0], Some(cr));
                 }
             } else {
-                // Same heuristic as the reference: lowest-index unassigned variable, `false` first.
+                // NO CONFLICT: lowest-index unassigned variable, `false` first.
                 match self.assigns.iter().position(|a| a.is_undef()) {
                     None => {
+                        // Model found.
                         self.model.clone_from(&self.assigns);
                         return SolveResult::Sat;
                     }
                     Some(v) => {
                         self.stats.decisions += 1;
-                        self.new_decision_level(false);
+                        self.new_decision_level();
                         self.unchecked_enqueue(Var(v as u32).neg_lit(), None);
                     }
                 }
@@ -461,7 +602,7 @@ mod tests {
     /// lists of their negations, and nothing else is in the watch lists.
     fn assert_watch_invariant(s: &Solver) {
         let mut expected: Vec<(usize, CRef)> = Vec::new();
-        for &cr in &s.clauses {
+        for &cr in s.clauses.iter().chain(&s.learnts) {
             let c = s.ca.lits(cr);
             expected.push(((!c[0]).index(), cr));
             expected.push(((!c[1]).index(), cr));
@@ -513,7 +654,7 @@ mod tests {
         let (a, b) = (s.clauses[0], s.clauses[1]);
 
         // ¬x1: both clauses move their watch from x1 to x3 / ¬x3.
-        s.new_decision_level(false);
+        s.new_decision_level();
         s.unchecked_enqueue(l(-1), None);
         assert_eq!(s.propagate(), None);
         assert_eq!(s.ca.lits(a)[..2], [l(2), l(3)]);
@@ -521,7 +662,7 @@ mod tests {
         assert_watch_invariant(&s);
 
         // ¬x2: clause a implies x3, which falsifies clause b.
-        s.new_decision_level(false);
+        s.new_decision_level();
         s.unchecked_enqueue(l(-2), None);
         assert_eq!(s.propagate(), Some(b));
         assert_eq!(s.value(l(3)), LBool::True);
@@ -537,6 +678,75 @@ mod tests {
         assert!(s.assigns.iter().all(|a| a.is_undef()));
         assert_watch_invariant(&s);
         assert_eq!(s.solve(), SolveResult::Sat);
+    }
+
+    /// A hand-built implication graph with a known first UIP.
+    ///
+    /// Level 1: decide ¬x1. Level 2: decide ¬x2; then
+    /// (x1 ∨ x2 ∨ x3) implies x3, (¬x3 ∨ x4) implies x4, (¬x3 ∨ x5) implies x5,
+    /// and (¬x4 ∨ ¬x5 ∨ x1) is falsified. x3 dominates the conflict at level 2,
+    /// so the 1UIP clause is (¬x3 ∨ x1), asserting ¬x3 after a backjump to level 1.
+    #[test]
+    fn analyze_finds_first_uip_and_swaps_highest_level_to_position_1() {
+        let mut s = solver_with_vars(6);
+        assert!(s.add_clause(&[l(1), l(2), l(3)]));
+        assert!(s.add_clause(&[l(-3), l(4)]));
+        assert!(s.add_clause(&[l(-3), l(5)]));
+        assert!(s.add_clause(&[l(-4), l(-5), l(1)]));
+        s.new_decision_level();
+        s.unchecked_enqueue(l(-1), None);
+        assert_eq!(s.propagate(), None);
+        s.new_decision_level();
+        s.unchecked_enqueue(l(-2), None);
+        let confl = s.propagate().expect("conflict");
+        let (learnt, bt) = s.analyze(confl);
+        assert_eq!(learnt, vec![l(-3), l(1)]);
+        assert_eq!(bt, 1);
+        assert!(s.seen.iter().all(|&b| !b), "seen is cleared");
+
+        // Literals from two lower levels: the highest one (level 2) must end up at
+        // position 1 and give the backjump level. Level 1: ¬x2, level 2: ¬x3,
+        // level 3: ¬x1, which implies x5 and falsifies (x1 ∨ x2 ∨ x3 ∨ ¬x5). The
+        // decision ¬x1 is the UIP, so the learnt clause is (x1 ∨ x2 ∨ x3).
+        let mut s = solver_with_vars(6);
+        assert!(s.add_clause(&[l(1), l(2), l(3), l(5)]));
+        assert!(s.add_clause(&[l(1), l(2), l(3), l(-5)]));
+        for d in [-2, -3, -1] {
+            assert_eq!(s.propagate(), None);
+            s.new_decision_level();
+            s.unchecked_enqueue(l(d), None);
+        }
+        let confl = s.propagate().expect("conflict");
+        let (learnt, bt) = s.analyze(confl);
+        assert_eq!(learnt.len(), 3);
+        assert_eq!(learnt[0], l(1));
+        assert_eq!(learnt[1], l(3), "the level-2 literal is at position 1");
+        assert_eq!(learnt[2], l(2));
+        assert_eq!(bt, 2);
+    }
+
+    #[test]
+    fn learnt_clauses_are_attached_and_reported() {
+        // Pigeonhole 3 -> 2 is UNSAT and needs learning to finish.
+        let mut s = solver_with_vars(6);
+        let p = |i: i32, h: i32| i * 2 + h + 1; // pigeon i in hole h
+        for i in 0..3 {
+            assert!(s.add_clause(&[l(p(i, 0)), l(p(i, 1))]));
+        }
+        for h in 0..2 {
+            for i in 0..3 {
+                for k in i + 1..3 {
+                    assert!(s.add_clause(&[l(-p(i, h)), l(-p(k, h))]));
+                }
+            }
+        }
+        assert_eq!(s.solve(), SolveResult::Unsat);
+        assert!(s.stats().learnts > 0);
+        assert_eq!(s.learnt_clauses().count() as u64, s.stats().learnts);
+        assert_eq!(s.learnt_clauses().map(|c| c.len() as u64).sum::<u64>(), s.stats().learnt_literals);
+        assert!(s.learnt_clauses().all(|c| !c.is_empty()));
+        assert!(s.learnts.iter().all(|&cr| s.ca.learnt(cr)));
+        assert_watch_invariant(&s);
     }
 
     #[test]

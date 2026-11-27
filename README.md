@@ -30,6 +30,9 @@ cargo clippy --all-targets -- -D warnings
 clauses = round(4.26 × vars), fixed seeds) with this solver, the built-in reference DPLL
 (`minisat_rs::reference`) and [splr](https://crates.io/crates/splr), and requires all
 three to agree; every SAT model is checked clause by clause.
+It also solves 300 instances with 60–100 variables and compares them with splr only.
+`tests/learning.rs` checks, with the reference DPLL, that the clauses the solver learns
+are implied by the input (300 instances with 20–40 variables, up to 50 learnt clauses each).
 
 ## SATLIB check
 

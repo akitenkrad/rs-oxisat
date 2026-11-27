@@ -24,6 +24,9 @@ fn sat_output_and_exit_code() {
     assert_eq!(v, vec!["v -1 2 0"]);
     assert!(out.lines().any(|l| l.starts_with("c decisions:")));
     assert!(out.lines().any(|l| l.starts_with("c propagations:")));
+    assert!(out.lines().any(|l| l.starts_with("c conflicts:")));
+    assert!(out.lines().any(|l| l.starts_with("c learnts:")));
+    assert!(out.lines().any(|l| l.starts_with("c learnt lits:")));
 }
 
 #[test]
