@@ -4,8 +4,12 @@
 # usage: scripts/check-satlib.sh <dir> <sat|unsat>
 #   e.g. scripts/check-satlib.sh bench/satlib/uf20-91 sat
 #
-# Expects exit code 10 for sat and 20 for unsat. Prints a pass/fail count and the
-# failing files, and exits non-zero on any mismatch (or if no .cnf is found).
+# Expects exit code 10 for sat and 20 for unsat. Prints a pass/fail count, the
+# failing files, the total wall time, and the maximum per-instance wall time with
+# the slowest file; exits non-zero on any mismatch (or if no .cnf is found).
+#
+# Per-instance times are measured with perl's Time::HiRes, because macOS ships
+# neither GNU `timeout`/`date +%N` nor a bash with $EPOCHREALTIME (bash 3.2).
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
@@ -27,15 +31,35 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cargo build --release --quiet --manifest-path "$ROOT/Cargo.toml"
 BIN="$ROOT/target/release/rs-minisat"
 
+# Runs "$@" with stdout/stderr discarded; prints "<exit code> <wall seconds>".
+timed_run() {
+    perl -MTime::HiRes=time -e '
+        my $t = time;
+        my $pid = fork() // die "fork: $!";
+        if ($pid == 0) {
+            open(STDOUT, ">", "/dev/null");
+            open(STDERR, ">", "/dev/null");
+            exec(@ARGV) or exit 127;
+        }
+        waitpid($pid, 0);
+        my $code = $? & 127 ? 128 + ($? & 127) : $? >> 8;
+        printf "%d %.6f\n", $code, time - $t;
+    ' "$@"
+}
+
 pass=0
 fail=0
 failures=()
-start=$(date +%s)
+max_time=0
+slowest=""
+total_time=0
 while IFS= read -r -d '' f; do
-    set +e
-    "$BIN" "$f" > /dev/null 2>&1
-    code=$?
-    set -e
+    read -r code secs < <(timed_run "$BIN" "$f")
+    total_time=$(perl -e 'printf "%.6f", $ARGV[0] + $ARGV[1]' "$total_time" "$secs")
+    if perl -e 'exit !($ARGV[0] > $ARGV[1])' "$secs" "$max_time"; then
+        max_time="$secs"
+        slowest="$f"
+    fi
     if [ "$code" -eq "$expected" ]; then
         pass=$((pass + 1))
     else
@@ -43,13 +67,13 @@ while IFS= read -r -d '' f; do
         failures+=("$f (exit $code)")
     fi
 done < <(find "$dir" -maxdepth 1 -type f -name '*.cnf' -print0 | sort -z)
-elapsed=$(( $(date +%s) - start ))
 
 total=$((pass + fail))
 for f in ${failures[@]+"${failures[@]}"}; do
     echo "FAIL: $f"
 done
-echo "$dir: expected $2: pass $pass/$total, fail $fail (${elapsed}s)"
+printf '%s: expected %s: pass %d/%d, fail %d (total %.2fs, max %.3fs: %s)\n' \
+    "$dir" "$2" "$pass" "$total" "$fail" "$total_time" "$max_time" "$(basename "${slowest:-none}")"
 
 if [ "$total" -eq 0 ]; then
     echo "no .cnf files in $dir" >&2

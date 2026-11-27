@@ -27,6 +27,9 @@ fn sat_output_and_exit_code() {
     assert!(out.lines().any(|l| l.starts_with("c conflicts:")));
     assert!(out.lines().any(|l| l.starts_with("c learnts:")));
     assert!(out.lines().any(|l| l.starts_with("c learnt lits:")));
+    for key in ["c restarts:", "c reduce dbs:", "c removed lrnt:", "c gcs:"] {
+        assert!(out.lines().any(|l| l.starts_with(key)), "missing {key}: {out}");
+    }
 }
 
 #[test]

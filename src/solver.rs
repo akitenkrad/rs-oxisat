@@ -1,21 +1,25 @@
 //! The solver API, shaped like MiniSat 2.2's `Solver` so that later phases can
 //! replace the internals without changing callers.
 //!
-//! Phase 3 engine:
-//! - clauses live in a flat arena ([`ClauseAllocator`]);
+//! Engine (phase 4):
+//! - clauses live in a flat arena ([`ClauseAllocator`]), compacted by garbage
+//!   collection with clause relocation (MiniSat's `garbageCollect` / `relocAll`);
 //! - unit propagation uses two watched literals with blockers, a faithful port of
-//!   MiniSat 2.2's `Solver::propagate`;
-//! - assignments are kept on a trail split into decision levels (`trail_lim`);
-//! - search is CDCL: every conflict is analysed into a first-UIP learnt clause
-//!   (a port of MiniSat 2.2's `Solver::analyze` without clause minimisation), the
-//!   solver backjumps non-chronologically to the clause's asserting level, and the
-//!   learnt clause is stored and asserts its UIP literal.
+//!   MiniSat 2.2's `Solver::propagate`; removed clauses are detached lazily, as
+//!   MiniSat's `OccLists` do (the watch lists are "smudged" and cleaned later);
+//! - search is CDCL with first-UIP learning (MiniSat's `analyze`, without clause
+//!   minimisation), non-chronological backjumping, VSIDS branching over a binary
+//!   heap ([`crate::heap`]), Luby restarts, learnt-clause database reduction
+//!   (`reduceDB`) and top-level simplification (`simplify`), all ported from
+//!   MiniSat 2.2's `core/Solver.cc`.
 //!
-//! Not yet: VSIDS (branching is still the lowest-index unassigned variable, `false`
-//! first, MiniSat's default polarity), restarts, phase saving, learnt-clause
-//! minimisation and learnt-clause deletion. Learnt clauses are kept forever.
+//! Not yet (phase 5): learnt-clause minimisation, phase saving, random decisions.
+//! The decision polarity is fixed at MiniSat's default (`polarity[v] = true`, i.e.
+//! the negative literal is tried first).
 
 use crate::clause::{CRef, ClauseAllocator};
+use crate::heap::Heap;
+use crate::sort::sort_by_lt;
 use crate::types::{LBool, Lit, Var};
 
 /// The outcome of [`Solver::solve`].
@@ -34,6 +38,10 @@ pub struct Stats {
     /// Number of branching decisions. In [`crate::reference`] a flipped (second)
     /// branch is not a decision; [`Solver`] has no flipped branches (a literal
     /// asserted by a learnt clause is an implication, not a decision).
+    ///
+    /// MiniSat increments `decisions` before calling `pickBranchLit`, so it also
+    /// counts the final call that finds no unassigned variable; [`Solver`] counts
+    /// only branching literals actually assigned.
     pub decisions: u64,
     /// Unit-propagation work.
     ///
@@ -49,18 +57,78 @@ pub struct Stats {
     /// Number of conflicts (falsified clauses) found during search.
     ///
     /// [`Solver`] does not count a conflict found by the level-0 propagation inside
-    /// [`Solver::add_clause`] (MiniSat does not either); [`crate::reference`], which
-    /// has no `add_clause`, counts it when it meets it in search.
+    /// [`Solver::add_clause`] or [`Solver::simplify`] (MiniSat does not either);
+    /// [`crate::reference`], which has no `add_clause`, counts it when it meets it in search.
     pub conflicts: u64,
     /// [`Solver`] only: number of learnt clauses produced by conflict analysis,
     /// **including** learnt units (which are not stored in the clause database but
-    /// assigned at level 0). Learnt clauses are never deleted in this phase, so this
-    /// is also the number of learnt clauses kept. Always 0 for [`crate::reference`].
+    /// assigned at level 0). Since phase 4 learnt clauses can be removed again, so
+    /// this is `num_learnts() + learnt units + removed_learnts`. Always 0 for
+    /// [`crate::reference`].
     pub learnts: u64,
     /// [`Solver`] only: total number of literals over all learnt clauses, units
     /// included (MiniSat's `tot_literals`; without minimisation, MiniSat's
     /// `max_literals` would be the same). Always 0 for [`crate::reference`].
     pub learnt_literals: u64,
+    /// [`Solver`] only: number of restarts, i.e. calls to `search` that hit their
+    /// conflict budget and returned undecided. (MiniSat's `starts` counts calls to
+    /// `search`, which is `restarts + 1` per decided `solve`.)
+    pub restarts: u64,
+    /// [`Solver`] only: number of `reduce_db` calls.
+    pub reduce_dbs: u64,
+    /// [`Solver`] only: learnt clauses removed, by `reduce_db` or because
+    /// `simplify` found them satisfied at level 0.
+    pub removed_learnts: u64,
+    /// [`Solver`] only: number of arena garbage collections.
+    pub gcs: u64,
+}
+
+/// Tuning parameters, with MiniSat 2.2's defaults (see [`SolverOptions::default`]).
+///
+/// Learnt-clause minimisation, phase saving and random decisions are not
+/// implemented yet, so their options do not exist yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolverOptions {
+    /// Variable activity decay factor (`-var-decay`, default 0.95).
+    pub var_decay: f64,
+    /// Clause activity decay factor (`-cla-decay`, default 0.999).
+    pub clause_decay: f64,
+    /// Use the Luby restart sequence (`-luby`, default true); otherwise geometric.
+    pub luby_restart: bool,
+    /// The base restart interval in conflicts (`-rfirst`, default 100).
+    pub restart_first: i32,
+    /// Restart interval increase factor (`-rinc`, default 2.0).
+    pub restart_inc: f64,
+    /// Initial limit on learnt clauses as a fraction of the problem clauses (default 1/3).
+    pub learntsize_factor: f64,
+    /// Growth factor of the learnt-clause limit (default 1.1).
+    pub learntsize_inc: f64,
+    /// Conflicts before the first learnt-limit adjustment (default 100).
+    pub learntsize_adjust_start_confl: i32,
+    /// Growth factor of the adjustment interval (default 1.5).
+    pub learntsize_adjust_inc: f64,
+    /// Fraction of wasted arena words that triggers garbage collection (`-gc-frac`, default 0.20).
+    pub garbage_frac: f64,
+    /// Remove satisfied problem clauses in `simplify` (default true).
+    pub remove_satisfied: bool,
+}
+
+impl Default for SolverOptions {
+    fn default() -> Self {
+        SolverOptions {
+            var_decay: 0.95,
+            clause_decay: 0.999,
+            luby_restart: true,
+            restart_first: 100,
+            restart_inc: 2.0,
+            learntsize_factor: 1.0 / 3.0,
+            learntsize_inc: 1.1,
+            learntsize_adjust_start_confl: 100,
+            learntsize_adjust_inc: 1.5,
+            garbage_frac: 0.20,
+            remove_satisfied: true,
+        }
+    }
 }
 
 /// An entry of a watch list: the clause, plus a "blocker" literal of that clause.
@@ -69,6 +137,25 @@ pub struct Stats {
 pub struct Watcher {
     pub cref: CRef,
     pub blocker: Lit,
+}
+
+/// MiniSat's `luby(y, x)`: the `x`-th element (0-based) of the Luby sequence
+/// scaled by powers of `y`. For `y = 2`: 1, 1, 2, 1, 1, 2, 4, 1, 1, 2, ...
+pub fn luby(y: f64, mut x: i32) -> f64 {
+    // Find the finite subsequence that contains index `x`, and the size of that subsequence.
+    let mut size: i32 = 1;
+    let mut seq: i32 = 0;
+    while size < x + 1 {
+        seq += 1;
+        size = 2 * size + 1;
+    }
+    while size - 1 != x {
+        size = (size - 1) >> 1;
+        seq -= 1;
+        x %= size;
+    }
+    // C's `pow(double, double)`.
+    y.powf(seq as f64)
 }
 
 /// A SAT solver with MiniSat's incremental-construction interface.
@@ -90,8 +177,18 @@ pub struct Watcher {
 /// clause is unit (`c[0]` is enqueued) or conflicting. Watch lists are never
 /// touched on backtracking: a watch on a literal that becomes unassigned again is
 /// still a valid watch.
+///
+/// # Lazy detaching (MiniSat's `OccLists`)
+///
+/// Removing a clause does not search the two watch lists for its watchers. The
+/// clause is marked deleted and both lists are marked *dirty* (`smudge`); a dirty
+/// list still holds watchers of deleted clauses until it is *cleaned*, which drops
+/// them while keeping the order of the rest. All dirty lists are cleaned at the
+/// start of every `propagate` (MiniSat 2.2's `watches.cleanAll()`) and before
+/// garbage collection, so neither ever meets a watcher of a deleted clause.
 #[derive(Clone, Debug)]
 pub struct Solver {
+    opts: SolverOptions,
     /// `false` once the clause set is known to be UNSAT.
     ok: bool,
     model: Vec<LBool>,
@@ -101,7 +198,7 @@ pub struct Solver {
     ca: ClauseAllocator,
     /// Problem clauses (size ≥ 2) attached to the watch lists.
     clauses: Vec<CRef>,
-    /// Learnt clauses (size ≥ 2) attached to the watch lists. Never deleted in this phase.
+    /// Learnt clauses (size ≥ 2) attached to the watch lists.
     learnts: Vec<CRef>,
     /// Learnt unit clauses, in the order they were learnt. They are assigned at
     /// level 0 and not stored in the arena; kept so that [`Solver::learnt_clauses`]
@@ -109,6 +206,14 @@ pub struct Solver {
     learnt_units: Vec<Lit>,
     /// Indexed by `Lit::index()`; see the convention above.
     watches: Vec<Vec<Watcher>>,
+    /// `dirty[p.index()]`: `watches[p]` may hold watchers of deleted clauses.
+    dirty: Vec<bool>,
+    /// The dirty lists, possibly with duplicates (MiniSat's `dirties`).
+    dirties: Vec<Lit>,
+    /// Total literals of the attached problem clauses (MiniSat's `clauses_literals`).
+    clauses_literals: u64,
+    /// Total literals of the attached learnt clauses (MiniSat's `learnts_literals`).
+    learnts_literals: u64,
 
     // Assignment state.
     /// Current value of each variable.
@@ -122,7 +227,9 @@ pub struct Solver {
     /// `c[0]` only, and `search` enqueues `learnt[0]` with the learnt clause as reason.
     /// While `v` stays assigned nothing moves that literal: `propagate` only swaps
     /// `c[0]` and `c[1]` when `c[0]` is the literal just made false, which cannot be
-    /// the (true) implied literal.
+    /// the (true) implied literal. A reason clause is never removed: `reduce_db`
+    /// keeps locked clauses, and `remove_clause` clears the reason of a locked
+    /// clause removed by `simplify` (at level 0, where reasons are not used).
     reason: Vec<Option<CRef>>,
     /// Assigned literals in assignment order.
     trail: Vec<Lit>,
@@ -130,6 +237,32 @@ pub struct Solver {
     trail_lim: Vec<usize>,
     /// Head of the propagation queue: `trail[qhead..]` are not yet propagated.
     qhead: usize,
+
+    // Heuristics.
+    /// VSIDS activity of each variable.
+    activity: Vec<f64>,
+    /// Amount to bump a variable's activity with.
+    var_inc: f64,
+    /// Amount to bump a learnt clause's activity with. An `f64`, as in MiniSat,
+    /// although the stored clause activity is an `f32`.
+    cla_inc: f64,
+    /// Unassigned decision variables ordered by activity (MiniSat's `order_heap`).
+    order_heap: Heap,
+    /// Preferred sign of each variable when branching (`true` = negative literal).
+    /// Always `true` in this phase (MiniSat's default; no phase saving).
+    polarity: Vec<bool>,
+    /// Whether each variable may be branched on. Always `true` in this phase.
+    decision: Vec<bool>,
+
+    // Database management.
+    /// Number of top-level assignments at the last `simplify` (−1 initially).
+    simp_db_assigns: i64,
+    /// Remaining propagations before `simplify` does work again.
+    simp_db_props: i64,
+    /// Limit on the number of learnt clauses before `reduce_db`.
+    max_learnts: f64,
+    learntsize_adjust_confl: f64,
+    learntsize_adjust_cnt: i32,
 
     // Conflict analysis.
     /// Per-variable mark used by `analyze`; all `false` between calls.
@@ -148,9 +281,34 @@ fn lit_value(assigns: &[LBool], l: Lit) -> LBool {
     if l.sign() { !v } else { v }
 }
 
+/// MiniSat's `varBumpActivity(v, var_inc)`, on the fields it touches, so that it
+/// can be called while a clause in the arena is borrowed.
+#[inline]
+fn var_bump_activity(activity: &mut [f64], var_inc: &mut f64, order_heap: &mut Heap, v: Var) {
+    let a = &mut activity[v.index()];
+    *a += *var_inc;
+    if *a > 1e100 {
+        // Rescale.
+        for x in activity.iter_mut() {
+            *x *= 1e-100;
+        }
+        *var_inc *= 1e-100;
+    }
+    // Update `order_heap` with respect to the new activity.
+    if order_heap.in_heap(v) {
+        order_heap.decrease(activity, v);
+    }
+}
+
 impl Solver {
     pub fn new() -> Solver {
+        Solver::with_options(SolverOptions::default())
+    }
+
+    /// A solver with the given options.
+    pub fn with_options(opts: SolverOptions) -> Solver {
         Solver {
+            opts,
             ok: true,
             model: Vec::new(),
             stats: Stats::default(),
@@ -159,26 +317,53 @@ impl Solver {
             learnts: Vec::new(),
             learnt_units: Vec::new(),
             watches: Vec::new(),
+            dirty: Vec::new(),
+            dirties: Vec::new(),
+            clauses_literals: 0,
+            learnts_literals: 0,
             assigns: Vec::new(),
             level: Vec::new(),
             reason: Vec::new(),
             trail: Vec::new(),
             trail_lim: Vec::new(),
             qhead: 0,
+            activity: Vec::new(),
+            var_inc: 1.0,
+            cla_inc: 1.0,
+            order_heap: Heap::new(),
+            polarity: Vec::new(),
+            decision: Vec::new(),
+            simp_db_assigns: -1,
+            simp_db_props: 0,
+            max_learnts: 0.0,
+            learntsize_adjust_confl: 0.0,
+            learntsize_adjust_cnt: 0,
             seen: Vec::new(),
         }
     }
 
-    /// Creates a fresh variable.
+    /// The options this solver was created with.
+    pub fn options(&self) -> &SolverOptions {
+        &self.opts
+    }
+
+    /// Creates a fresh variable (MiniSat's `newVar()` with the default sign and
+    /// `dvar = true`): activity 0, polarity `true`, inserted into the order heap.
     pub fn new_var(&mut self) -> Var {
         let v = Var(u32::try_from(self.assigns.len()).expect("too many variables"));
         assert!(v.0 < u32::MAX / 2, "too many variables");
+        self.watches.push(Vec::new()); // positive literal
+        self.watches.push(Vec::new()); // negative literal
+        self.dirty.push(false);
+        self.dirty.push(false);
         self.assigns.push(LBool::Undef);
         self.level.push(0);
         self.reason.push(None);
+        self.activity.push(0.0);
         self.seen.push(false);
-        self.watches.push(Vec::new()); // positive literal
-        self.watches.push(Vec::new()); // negative literal
+        self.polarity.push(true);
+        self.decision.push(true);
+        self.insert_var_order(v);
         v
     }
 
@@ -188,7 +373,8 @@ impl Solver {
 
     /// Number of stored problem clauses, as MiniSat's `nClauses()`. After
     /// normalisation, tautologies and clauses satisfied at level 0 are dropped and
-    /// unit clauses become level-0 assignments, so none of those are counted.
+    /// unit clauses become level-0 assignments, so none of those are counted;
+    /// `simplify` also removes problem clauses satisfied at level 0.
     pub fn num_clauses(&self) -> usize {
         self.clauses.len()
     }
@@ -253,19 +439,41 @@ impl Solver {
         }
     }
 
-    /// Solves the clause set added so far. Returns at decision level 0, so more
-    /// clauses can be added and `solve` called again.
+    /// Solves the clause set added so far (MiniSat's `solve_()` without
+    /// assumptions). Returns at decision level 0, so more clauses can be added and
+    /// `solve` called again.
     pub fn solve(&mut self) -> SolveResult {
         self.model.clear();
         if !self.ok {
             return SolveResult::Unsat;
         }
-        let result = self.search();
+
+        self.max_learnts = self.num_clauses() as f64 * self.opts.learntsize_factor;
+        self.learntsize_adjust_confl = self.opts.learntsize_adjust_start_confl as f64;
+        self.learntsize_adjust_cnt = self.learntsize_adjust_confl as i32;
+
+        let mut curr_restarts: i32 = 0;
+        let status = loop {
+            let rest_base = if self.opts.luby_restart {
+                luby(self.opts.restart_inc, curr_restarts)
+            } else {
+                self.opts.restart_inc.powf(curr_restarts as f64)
+            };
+            // C++ converts the `double` argument to `int` implicitly; Rust's `as`
+            // saturates instead of being undefined on overflow.
+            let status = self.search((rest_base * self.opts.restart_first as f64) as i32);
+            curr_restarts += 1;
+            match status {
+                Some(s) => break s,
+                None => self.stats.restarts += 1,
+            }
+        };
+
         self.cancel_until(0);
-        if result == SolveResult::Unsat {
+        if status == SolveResult::Unsat {
             self.ok = false;
         }
-        result
+        status
     }
 
     /// The satisfying assignment from the last successful [`Solver::solve`],
@@ -284,15 +492,51 @@ impl Solver {
         self.learnts.len()
     }
 
-    /// Every clause learnt so far, read-only: first the stored learnt clauses
-    /// (size ≥ 2, in learning order), then the learnt units (as one-literal slices,
-    /// in learning order). The literal order inside a stored clause is whatever
-    /// propagation has left it in.
+    /// The learnt clauses currently known, read-only: first the stored learnt
+    /// clauses (size ≥ 2; those not yet removed by `reduce_db` or `simplify`, in
+    /// database order, which `reduce_db` permutes), then every learnt unit (as
+    /// one-literal slices, in learning order). The literal order inside a stored
+    /// clause is whatever propagation has left it in.
     pub fn learnt_clauses(&self) -> impl Iterator<Item = &[Lit]> + '_ {
         self.learnts
             .iter()
             .map(|&cr| self.ca.lits(cr))
             .chain(self.learnt_units.iter().map(std::slice::from_ref))
+    }
+
+    /// MiniSat's `simplify()`: at decision level 0, propagates, then (unless
+    /// nothing changed since the last call, or the propagation budget since then is
+    /// not used up) removes the learnt clauses — and, with `remove_satisfied`, the
+    /// problem clauses — that are satisfied at level 0, and rebuilds the order heap.
+    ///
+    /// Returns `false` if the clause set is now known to be UNSAT.
+    ///
+    /// # Panics
+    /// If called above decision level 0 (never the case between `solve` calls).
+    pub fn simplify(&mut self) -> bool {
+        assert_eq!(self.decision_level(), 0, "simplify must be called at decision level 0");
+
+        if !self.ok || self.propagate().is_some() {
+            self.ok = false;
+            return false;
+        }
+
+        if self.n_assigns() as i64 == self.simp_db_assigns || self.simp_db_props > 0 {
+            return true;
+        }
+
+        // Remove satisfied clauses.
+        self.remove_satisfied(true);
+        if self.opts.remove_satisfied {
+            self.remove_satisfied(false);
+        }
+        self.check_garbage();
+        self.rebuild_order_heap();
+
+        self.simp_db_assigns = self.n_assigns() as i64;
+        // (MiniSat: "shouldn't depend on stats really, but it will do for now")
+        self.simp_db_props = (self.clauses_literals + self.learnts_literals) as i64;
+        true
     }
 
     // ---------------------------------------------------------------------
@@ -306,6 +550,11 @@ impl Solver {
     #[inline]
     fn decision_level(&self) -> usize {
         self.trail_lim.len()
+    }
+
+    #[inline]
+    fn n_assigns(&self) -> usize {
+        self.trail.len()
     }
 
     fn new_decision_level(&mut self) {
@@ -322,6 +571,41 @@ impl Solver {
         self.trail.push(p);
     }
 
+    /// MiniSat's `insertVarOrder`.
+    #[inline]
+    fn insert_var_order(&mut self, v: Var) {
+        if !self.order_heap.in_heap(v) && self.decision[v.index()] {
+            self.order_heap.insert(&self.activity, v);
+        }
+    }
+
+    /// MiniSat's `varDecayActivity`.
+    #[inline]
+    fn var_decay_activity(&mut self) {
+        self.var_inc *= 1.0 / self.opts.var_decay;
+    }
+
+    /// MiniSat's `claBumpActivity`. The stored activity is an `f32`, `cla_inc` an
+    /// `f64`; as in C++, `float += double` is computed in `double` and rounded.
+    fn cla_bump_activity(&mut self, cr: CRef) {
+        let a = (self.ca.activity(cr) as f64 + self.cla_inc) as f32;
+        self.ca.set_activity(cr, a);
+        if a as f64 > 1e20 {
+            // Rescale.
+            for &l in &self.learnts {
+                let scaled = (self.ca.activity(l) as f64 * 1e-20) as f32;
+                self.ca.set_activity(l, scaled);
+            }
+            self.cla_inc *= 1e-20;
+        }
+    }
+
+    /// MiniSat's `claDecayActivity`.
+    #[inline]
+    fn cla_decay_activity(&mut self) {
+        self.cla_inc *= 1.0 / self.opts.clause_decay;
+    }
+
     /// MiniSat's `attachClause`; see the watch-list convention on [`Solver`].
     fn attach_clause(&mut self, cr: CRef) {
         let c = self.ca.lits(cr);
@@ -329,32 +613,158 @@ impl Solver {
         let (c0, c1) = (c[0], c[1]);
         self.watches[(!c0).index()].push(Watcher { cref: cr, blocker: c1 });
         self.watches[(!c1).index()].push(Watcher { cref: cr, blocker: c0 });
+        if self.ca.learnt(cr) {
+            self.learnts_literals += c.len() as u64;
+        } else {
+            self.clauses_literals += c.len() as u64;
+        }
     }
 
-    /// Undoes every assignment above decision level `level`. Watch lists are left as they are.
+    /// MiniSat's `OccLists::smudge`.
+    #[inline]
+    fn smudge(&mut self, p: Lit) {
+        if !self.dirty[p.index()] {
+            self.dirty[p.index()] = true;
+            self.dirties.push(p);
+        }
+    }
+
+    /// MiniSat's `OccLists::clean`: drops the watchers of deleted clauses, keeping
+    /// the order of the others.
+    fn clean_watches(&mut self, p: Lit) {
+        let ca = &self.ca;
+        self.watches[p.index()].retain(|w| !ca.deleted(w.cref));
+        self.dirty[p.index()] = false;
+    }
+
+    /// MiniSat's `OccLists::cleanAll`.
+    fn clean_all_watches(&mut self) {
+        for i in 0..self.dirties.len() {
+            // `dirties` may contain duplicates, so check whether it is already cleaned.
+            let p = self.dirties[i];
+            if self.dirty[p.index()] {
+                self.clean_watches(p);
+            }
+        }
+        self.dirties.clear();
+    }
+
+    /// MiniSat's `detachClause(cr, strict = false)`: lazy detaching. The watchers
+    /// stay in place; both lists are smudged and cleaned before their next use.
+    fn detach_clause_lazy(&mut self, cr: CRef) {
+        let c = self.ca.lits(cr);
+        debug_assert!(c.len() >= 2);
+        let (c0, c1, len) = (c[0], c[1], c.len() as u64);
+        self.smudge(!c0);
+        self.smudge(!c1);
+        if self.ca.learnt(cr) {
+            self.learnts_literals -= len;
+        } else {
+            self.clauses_literals -= len;
+        }
+    }
+
+    /// MiniSat's `locked`: the clause is the reason of its first literal.
+    #[inline]
+    fn locked(&self, cr: CRef) -> bool {
+        let c0 = self.ca.lits(cr)[0];
+        self.value(c0) == LBool::True && self.reason[c0.var().index()] == Some(cr)
+    }
+
+    /// MiniSat's `removeClause`: detach lazily, clear a reason pointing at the
+    /// clause, mark it deleted and free its words.
+    fn remove_clause(&mut self, cr: CRef) {
+        self.detach_clause_lazy(cr);
+        // Don't leave pointers to freed memory.
+        if self.locked(cr) {
+            let v = self.ca.lits(cr)[0].var().index();
+            self.reason[v] = None;
+        }
+        self.ca.set_deleted(cr);
+        self.ca.free(cr);
+    }
+
+    /// MiniSat's `satisfied`.
+    fn satisfied(&self, cr: CRef) -> bool {
+        self.ca.lits(cr).iter().any(|&l| self.value(l) == LBool::True)
+    }
+
+    /// MiniSat's `removeSatisfied`, on `learnts` or `clauses`.
+    fn remove_satisfied(&mut self, learnt: bool) {
+        let mut cs = std::mem::take(if learnt { &mut self.learnts } else { &mut self.clauses });
+        let mut j = 0;
+        for i in 0..cs.len() {
+            let cr = cs[i];
+            if self.satisfied(cr) {
+                self.remove_clause(cr);
+                if learnt {
+                    self.stats.removed_learnts += 1;
+                }
+            } else {
+                cs[j] = cr;
+                j += 1;
+            }
+        }
+        cs.truncate(j);
+        if learnt {
+            self.learnts = cs;
+        } else {
+            self.clauses = cs;
+        }
+    }
+
+    /// MiniSat's `rebuildOrderHeap`.
+    fn rebuild_order_heap(&mut self) {
+        let vs: Vec<Var> = (0..self.num_vars() as u32)
+            .map(Var)
+            .filter(|&v| self.decision[v.index()] && self.assigns[v.index()].is_undef())
+            .collect();
+        self.order_heap.build(&self.activity, &vs);
+    }
+
+    /// Undoes every assignment above decision level `level` and puts the
+    /// unassigned variables back into the order heap, walking the trail from the
+    /// end as MiniSat's `cancelUntil` does. Watch lists are left as they are.
     fn cancel_until(&mut self, level: usize) {
         if self.decision_level() <= level {
             return;
         }
         let lim = self.trail_lim[level];
-        for &l in &self.trail[lim..] {
-            let v = l.var().index();
-            self.assigns[v] = LBool::Undef;
-            self.reason[v] = None;
+        for c in (lim..self.trail.len()).rev() {
+            let x = self.trail[c].var();
+            self.assigns[x.index()] = LBool::Undef;
+            self.reason[x.index()] = None;
+            self.insert_var_order(x);
         }
-        self.trail.truncate(lim);
         self.qhead = lim;
+        self.trail.truncate(lim);
         self.trail_lim.truncate(level);
+    }
+
+    /// MiniSat's `pickBranchLit` without random decisions: the unassigned decision
+    /// variable of highest activity, with its polarity (`true` = negative literal).
+    fn pick_branch_lit(&mut self) -> Option<Lit> {
+        let mut next: Option<Var> = None;
+        while next.is_none_or(|v| !self.assigns[v.index()].is_undef() || !self.decision[v.index()]) {
+            if self.order_heap.is_empty() {
+                return None;
+            }
+            next = Some(self.order_heap.remove_min(&self.activity));
+        }
+        let v = next.expect("loop exits with a variable");
+        Some(Lit::new(v, self.polarity[v.index()]))
     }
 
     /// Propagates all enqueued facts. Returns the conflicting clause, if any.
     /// On a conflict the queue is emptied (`qhead = trail.len()`).
     ///
     /// A port of MiniSat 2.2's `Solver::propagate`; `i` and `j` are its read and
-    /// write cursors over the watch list.
+    /// write cursors over the watch list. As there, all dirty watch lists are
+    /// cleaned first, so no watcher of a deleted clause is ever visited.
     pub(crate) fn propagate(&mut self) -> Option<CRef> {
         let mut confl = None;
         let mut num_props = 0u64;
+        self.clean_all_watches();
         while self.qhead < self.trail.len() {
             let p = self.trail[self.qhead]; // `p` is the enqueued fact to propagate
             self.qhead += 1;
@@ -379,6 +789,7 @@ impl Solver {
 
                 // Make sure the false literal is c[1].
                 let cr = ws[i].cref;
+                debug_assert!(!self.ca.deleted(cr), "watcher of a deleted clause in a clean list");
                 let c = self.ca.lits_mut(cr);
                 if c[0] == false_lit {
                     c[0] = c[1];
@@ -428,6 +839,7 @@ impl Solver {
             self.watches[p.index()] = ws;
         }
         self.stats.propagations += num_props;
+        self.simp_db_props -= num_props as i64;
         confl
     }
 
@@ -441,6 +853,11 @@ impl Solver {
     /// backjump level, so that after `cancel_until` the clause can be watched on
     /// `learnt[0]` (unassigned) and `learnt[1]` (the last literal to become
     /// unassigned on a later backjump). A unit clause backjumps to level 0.
+    ///
+    /// As MiniSat: every learnt clause met (the conflict clause and the reasons) is
+    /// bumped with `cla_bump_activity` before its literals are scanned, and every
+    /// variable newly marked `seen` (above level 0) is bumped with
+    /// `var_bump_activity` before being classified.
     ///
     /// Relies on the invariant documented on `reason`: the implied literal of a
     /// reason clause is at position 0, so it is skipped (`j` starts at 1) once `p`
@@ -456,12 +873,16 @@ impl Solver {
 
         loop {
             let cr = confl.expect("analyze: a literal at the current level other than the UIP has no reason");
+            if self.ca.learnt(cr) {
+                self.cla_bump_activity(cr);
+            }
             let c = self.ca.lits(cr);
             debug_assert!(p.is_none_or(|p| c[0] == p), "reason clause must have its implied literal at c[0]");
             let start = if p.is_none() { 0 } else { 1 };
             for &q in &c[start..] {
                 let v = q.var().index();
                 if !self.seen[v] && self.level[v] > 0 {
+                    var_bump_activity(&mut self.activity, &mut self.var_inc, &mut self.order_heap, q.var());
                     self.seen[v] = true;
                     if self.level[v] as usize >= current {
                         path_c += 1;
@@ -525,17 +946,168 @@ impl Solver {
         (out_learnt, bt_level)
     }
 
-    /// CDCL search: MiniSat 2.2's `Solver::search` loop without restarts,
-    /// learnt-clause reduction or top-level simplification. Leaves the trail in
-    /// place (the caller cancels to level 0); fills `model` on SAT.
-    fn search(&mut self) -> SolveResult {
-        debug_assert_eq!(self.decision_level(), 0);
+    /// MiniSat's `reduceDB`: sorts the learnt clauses with `reduceDB_lt` (binary
+    /// clauses last, the rest by increasing activity) and removes, among the
+    /// clauses that are neither binary nor locked, those in the first half and
+    /// those whose activity is below `cla_inc / learnts.len()`.
+    fn reduce_db(&mut self) {
+        let extra_lim = self.cla_inc / self.learnts.len() as f64; // Remove any clause below this activity
+
+        let mut learnts = std::mem::take(&mut self.learnts);
+        {
+            let ca = &self.ca;
+            // reduceDB_lt: x < y iff x.size() > 2 && (y.size() == 2 || x.activity() < y.activity())
+            sort_by_lt(&mut learnts, &mut |x: CRef, y: CRef| {
+                ca.size(x) > 2 && (ca.size(y) == 2 || ca.activity(x) < ca.activity(y))
+            });
+        }
+        // Don't delete binary or locked clauses. From the rest, delete clauses from the
+        // first half and clauses with activity smaller than `extra_lim`.
+        let n = learnts.len();
+        let mut j = 0;
+        for i in 0..n {
+            let cr = learnts[i];
+            if self.ca.size(cr) > 2 && !self.locked(cr) && (i < n / 2 || (self.ca.activity(cr) as f64) < extra_lim) {
+                self.remove_clause(cr);
+                self.stats.removed_learnts += 1;
+            } else {
+                learnts[j] = cr;
+                j += 1;
+            }
+        }
+        learnts.truncate(j);
+        self.learnts = learnts;
+        self.stats.reduce_dbs += 1;
+        self.check_garbage();
+    }
+
+    /// MiniSat's `checkGarbage()`.
+    fn check_garbage(&mut self) {
+        if self.ca.wasted() as f64 > self.ca.len_words() as f64 * self.opts.garbage_frac {
+            self.garbage_collect();
+        }
+    }
+
+    /// MiniSat's `garbageCollect`: copies every live clause into a new arena sized
+    /// for the live words, then swaps it in.
+    fn garbage_collect(&mut self) {
+        let mut to = ClauseAllocator::with_capacity(self.ca.len_words() - self.ca.wasted());
+        self.reloc_all(&mut to);
+        self.ca = to;
+        self.stats.gcs += 1;
+        if cfg!(debug_assertions) {
+            self.check_invariants();
+        }
+    }
+
+    /// MiniSat's `relocAll`: relocates, in this order, every watcher, the reason of
+    /// every assigned variable, the learnt clauses and the problem clauses.
+    fn reloc_all(&mut self, to: &mut ClauseAllocator) {
+        // All watchers. Cleaning first drops every watcher of a deleted clause.
+        self.clean_all_watches();
+        for ws in self.watches.iter_mut() {
+            for w in ws.iter_mut() {
+                self.ca.reloc(&mut w.cref, to);
+            }
+        }
+
+        // All reasons. A reason not yet relocated through a watcher must still be
+        // locked (the clause is the reason of its first literal) to be kept; MiniSat
+        // leaves any other reason as is, here it is cleared so that no dangling
+        // reference survives.
+        for i in 0..self.trail.len() {
+            let v = self.trail[i].var().index();
+            if let Some(r) = self.reason[v] {
+                if self.ca.reloced(r) || self.locked(r) {
+                    let mut r = r;
+                    self.ca.reloc(&mut r, to);
+                    self.reason[v] = Some(r);
+                } else {
+                    self.reason[v] = None;
+                }
+            }
+        }
+
+        // All learnt.
+        for cr in self.learnts.iter_mut() {
+            self.ca.reloc(cr, to);
+        }
+
+        // All original.
+        for cr in self.clauses.iter_mut() {
+            self.ca.reloc(cr, to);
+        }
+    }
+
+    /// Checks the clause-database invariants, panicking on a violation. Called
+    /// after every garbage collection in debug builds.
+    ///
+    /// - every watcher in a clean list points to a live clause (in a dirty list it
+    ///   may also point to a deleted one, not yet cleaned);
+    /// - the live clauses are exactly `clauses ∪ learnts`, each watched by its
+    ///   first two literals, once each, and nothing else is watched;
+    /// - every reason clause is live and has its implied literal at `c[0]`;
+    /// - `clauses_literals`, `learnts_literals` and the arena accounting add up.
+    pub(crate) fn check_invariants(&self) {
+        let mut expected: Vec<(usize, CRef)> = Vec::new();
+        let mut words = 0usize;
+        let (mut clause_lits, mut learnt_lits) = (0u64, 0u64);
+        for (&cr, learnt) in self.clauses.iter().map(|c| (c, false)).chain(self.learnts.iter().map(|c| (c, true))) {
+            assert!(!self.ca.deleted(cr), "clause {cr:?} in the database is deleted");
+            assert!(!self.ca.reloced(cr), "clause {cr:?} in the database is a forwarding stub");
+            assert_eq!(self.ca.learnt(cr), learnt, "clause {cr:?} is in the wrong list");
+            let c = self.ca.lits(cr);
+            assert!(c.len() >= 2);
+            expected.push(((!c[0]).index(), cr));
+            expected.push(((!c[1]).index(), cr));
+            words += 1 + c.len() + learnt as usize;
+            if learnt {
+                learnt_lits += c.len() as u64;
+            } else {
+                clause_lits += c.len() as u64;
+            }
+        }
+        assert_eq!(clause_lits, self.clauses_literals, "clauses_literals");
+        assert_eq!(learnt_lits, self.learnts_literals, "learnts_literals");
+        assert_eq!(words, self.ca.len_words() - self.ca.wasted(), "live words vs arena accounting");
+
+        let mut actual: Vec<(usize, CRef)> = Vec::new();
+        for (li, ws) in self.watches.iter().enumerate() {
+            for w in ws {
+                assert!(!self.ca.reloced(w.cref), "watcher of a relocated clause");
+                if self.ca.deleted(w.cref) {
+                    assert!(self.dirty[li], "watcher of a deleted clause in a clean list");
+                    continue;
+                }
+                actual.push((li, w.cref));
+            }
+        }
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "watch lists vs clause database");
+
+        for &p in &self.trail {
+            if let Some(r) = self.reason[p.var().index()] {
+                assert!(!self.ca.deleted(r) && !self.ca.reloced(r), "reason of {p} is not live");
+                assert_eq!(self.ca.lits(r)[0], p, "reason of {p} does not have it at c[0]");
+            }
+        }
+    }
+
+    /// MiniSat 2.2's `Solver::search(nof_conflicts)`: CDCL until a model is found
+    /// (`Some(Sat)`), the clause set is refuted (`Some(Unsat)`), or `nof_conflicts`
+    /// conflicts have happened in this call (`None`: restart; a negative budget
+    /// means no limit). Fills `model` on SAT; on a restart returns at level 0.
+    fn search(&mut self, nof_conflicts: i32) -> Option<SolveResult> {
+        debug_assert!(self.ok);
+        let mut conflict_c: i32 = 0;
         loop {
             if let Some(confl) = self.propagate() {
                 // CONFLICT
                 self.stats.conflicts += 1;
+                conflict_c = conflict_c.saturating_add(1);
                 if self.decision_level() == 0 {
-                    return SolveResult::Unsat;
+                    return Some(SolveResult::Unsat);
                 }
                 let (learnt, bt_level) = self.analyze(confl);
                 self.cancel_until(bt_level);
@@ -548,20 +1120,47 @@ impl Solver {
                     let cr = self.ca.alloc(&learnt, true);
                     self.learnts.push(cr);
                     self.attach_clause(cr);
+                    self.cla_bump_activity(cr);
                     self.unchecked_enqueue(learnt[0], Some(cr));
                 }
+
+                self.var_decay_activity();
+                self.cla_decay_activity();
+
+                self.learntsize_adjust_cnt -= 1;
+                if self.learntsize_adjust_cnt == 0 {
+                    self.learntsize_adjust_confl *= self.opts.learntsize_adjust_inc;
+                    self.learntsize_adjust_cnt = self.learntsize_adjust_confl as i32;
+                    self.max_learnts *= self.opts.learntsize_inc;
+                }
             } else {
-                // NO CONFLICT: lowest-index unassigned variable, `false` first.
-                match self.assigns.iter().position(|a| a.is_undef()) {
+                // NO CONFLICT
+                if nof_conflicts >= 0 && conflict_c >= nof_conflicts {
+                    // Reached the bound on the number of conflicts.
+                    self.cancel_until(0);
+                    return None;
+                }
+
+                // Simplify the set of problem clauses.
+                if self.decision_level() == 0 && !self.simplify() {
+                    return Some(SolveResult::Unsat);
+                }
+
+                if self.learnts.len() as f64 - self.n_assigns() as f64 >= self.max_learnts {
+                    // Reduce the set of learnt clauses.
+                    self.reduce_db();
+                }
+
+                match self.pick_branch_lit() {
                     None => {
                         // Model found.
                         self.model.clone_from(&self.assigns);
-                        return SolveResult::Sat;
+                        return Some(SolveResult::Sat);
                     }
-                    Some(v) => {
+                    Some(next) => {
                         self.stats.decisions += 1;
                         self.new_decision_level();
-                        self.unchecked_enqueue(Var(v as u32).neg_lit(), None);
+                        self.unchecked_enqueue(next, None);
                     }
                 }
             }
@@ -599,8 +1198,11 @@ mod tests {
     }
 
     /// Every attached clause has exactly its two first literals watched, in the
-    /// lists of their negations, and nothing else is in the watch lists.
+    /// lists of their negations, and nothing else is in the watch lists (other
+    /// than watchers of deleted clauses in dirty lists), plus the other
+    /// clause-database invariants.
     fn assert_watch_invariant(s: &Solver) {
+        s.check_invariants();
         let mut expected: Vec<(usize, CRef)> = Vec::new();
         for &cr in s.clauses.iter().chain(&s.learnts) {
             let c = s.ca.lits(cr);
@@ -611,7 +1213,7 @@ mod tests {
             .watches
             .iter()
             .enumerate()
-            .flat_map(|(li, ws)| ws.iter().map(move |w| (li, w.cref)))
+            .flat_map(|(li, ws)| ws.iter().filter(|w| !s.ca.deleted(w.cref)).map(move |w| (li, w.cref)))
             .collect();
         expected.sort();
         actual.sort();
@@ -742,8 +1344,15 @@ mod tests {
         }
         assert_eq!(s.solve(), SolveResult::Unsat);
         assert!(s.stats().learnts > 0);
-        assert_eq!(s.learnt_clauses().count() as u64, s.stats().learnts);
-        assert_eq!(s.learnt_clauses().map(|c| c.len() as u64).sum::<u64>(), s.stats().learnt_literals);
+        // Since phase 4 learnt clauses can be removed (by `reduce_db`, or by
+        // `simplify` once satisfied at level 0); every learnt clause is either
+        // still stored, a unit, or counted as removed.
+        assert_eq!(s.learnt_clauses().count(), s.num_learnts() + s.learnt_units.len());
+        assert_eq!(
+            (s.num_learnts() + s.learnt_units.len()) as u64 + s.stats().removed_learnts,
+            s.stats().learnts
+        );
+        assert!(s.learnt_clauses().map(|c| c.len() as u64).sum::<u64>() <= s.stats().learnt_literals);
         assert!(s.learnt_clauses().all(|c| !c.is_empty()));
         assert!(s.learnts.iter().all(|&cr| s.ca.learnt(cr)));
         assert_watch_invariant(&s);
@@ -763,5 +1372,177 @@ mod tests {
         assert!(!s.add_clause(&[l(-1), l(-3)]));
         assert!(!s.okay());
         assert_eq!(s.stats().conflicts, 0, "level-0 conflicts in add_clause are not counted");
+    }
+
+    #[test]
+    fn luby_prefix() {
+        let expected = [1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8];
+        let got: Vec<i64> = (0..expected.len() as i32).map(|i| luby(2.0, i) as i64).collect();
+        assert_eq!(got, expected);
+        // Next block: 1,1,2,1,1,2,4,1,1,2,1,1,2,4,8,16 ends at index 30.
+        assert_eq!(luby(2.0, 30), 16.0);
+        assert_eq!(luby(2.0, 15), 1.0);
+        assert_eq!(luby(3.0, 6), 9.0);
+    }
+
+    #[test]
+    fn default_options_are_minisat_defaults() {
+        let o = SolverOptions::default();
+        assert_eq!(o.var_decay, 0.95);
+        assert_eq!(o.clause_decay, 0.999);
+        assert!(o.luby_restart);
+        assert_eq!(o.restart_first, 100);
+        assert_eq!(o.restart_inc, 2.0);
+        assert_eq!(o.learntsize_factor, 1.0 / 3.0);
+        assert_eq!(o.learntsize_inc, 1.1);
+        assert_eq!(o.learntsize_adjust_start_confl, 100);
+        assert_eq!(o.learntsize_adjust_inc, 1.5);
+        assert_eq!(o.garbage_frac, 0.20);
+        assert!(o.remove_satisfied);
+        assert_eq!(Solver::new().options(), &o);
+    }
+
+    #[test]
+    fn vsids_bumps_and_branches_on_most_active() {
+        let mut s = solver_with_vars(4);
+        // Equal activity: the heap gives variable 0 first, negative literal.
+        assert_eq!(s.pick_branch_lit(), Some(l(-1)));
+        s.cancel_until(0);
+        var_bump_activity(&mut s.activity, &mut s.var_inc, &mut s.order_heap, Var(2));
+        assert_eq!(s.pick_branch_lit(), Some(l(-3)), "the bumped variable is picked first");
+        // Decay makes the next bump larger.
+        s.var_decay_activity();
+        assert!((s.var_inc - 1.0 / 0.95).abs() < 1e-12);
+        // Rescaling keeps the order and scales var_inc.
+        s.activity[1] = 2e100; // (1e100 + 1 == 1e100 in f64, which would not exceed the limit)
+        var_bump_activity(&mut s.activity, &mut s.var_inc, &mut s.order_heap, Var(1));
+        assert!(s.activity[1] > 1.9 && s.activity[1] < 2.1);
+        assert!(s.var_inc < 1e-90);
+    }
+
+    /// Hand-built learnt clauses; sets each activity.
+    fn add_learnt(s: &mut Solver, lits: &[i32], act: f32) -> CRef {
+        let ls: Vec<Lit> = lits.iter().map(|&d| l(d)).collect();
+        let cr = s.ca.alloc(&ls, true);
+        s.learnts.push(cr);
+        s.attach_clause(cr);
+        s.ca.set_activity(cr, act);
+        cr
+    }
+
+    fn learnt_set(s: &Solver) -> Vec<Vec<i32>> {
+        let mut v: Vec<Vec<i32>> = s
+            .learnts
+            .iter()
+            .map(|&cr| {
+                let mut c: Vec<i32> = s.ca.lits(cr).iter().map(|l| l.to_dimacs()).collect();
+                c.sort();
+                c
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn reduce_db_keeps_locked_and_binary_clauses() {
+        let mut s = Solver::with_options(SolverOptions {
+            garbage_frac: 1.0, // no GC here, so the CRefs stay valid
+            ..SolverOptions::default()
+        });
+        for _ in 0..12 {
+            s.new_var();
+        }
+        let binary = add_learnt(&mut s, &[1, 2], 0.0);
+        let locked = add_learnt(&mut s, &[3, 4, 5], 0.0);
+        let low = add_learnt(&mut s, &[6, 7, 8], 0.0);
+        let high = add_learnt(&mut s, &[6, 9, 10], 100.0);
+        let mid = add_learnt(&mut s, &[7, 11, 12], 50.0);
+        // Make `locked` the reason of x3: decide ¬x4, ¬x5, then propagate.
+        s.new_decision_level();
+        s.unchecked_enqueue(l(-4), None);
+        s.new_decision_level();
+        s.unchecked_enqueue(l(-5), None);
+        assert_eq!(s.propagate(), None);
+        assert_eq!(s.reason[2], Some(locked));
+        assert!(s.locked(locked));
+
+        // 5 learnts, cla_inc = 1: extra_lim = 0.2. Sorted: the two activity-0
+        // ternaries, then 50, 100, then the binary. The first half (2) are the
+        // activity-0 ternaries: `low` goes, `locked` stays; the rest have activity
+        // above extra_lim.
+        s.reduce_db();
+        assert_eq!(s.stats().reduce_dbs, 1);
+        assert_eq!(s.stats().removed_learnts, 1);
+        assert!(s.ca.deleted(low));
+        for cr in [binary, locked, high, mid] {
+            assert!(!s.ca.deleted(cr));
+            assert!(s.learnts.contains(&cr));
+        }
+        assert_eq!(*s.learnts.last().unwrap(), binary, "binary clauses sort last");
+        assert_eq!(s.reason[2], Some(locked), "reason untouched");
+        assert_watch_invariant(&s);
+
+        // A second round with everything at low activity: only binary and locked survive.
+        for &cr in &s.learnts.clone() {
+            s.ca.set_activity(cr, 0.0);
+        }
+        s.cla_inc = 1e6; // extra_lim far above every activity
+        s.reduce_db();
+        assert_eq!(learnt_set(&s), vec![vec![1, 2], vec![3, 4, 5]]);
+        assert_eq!(s.stats().removed_learnts, 3);
+        assert_watch_invariant(&s);
+    }
+
+    #[test]
+    fn reloc_keeps_reasons_valid() {
+        let mut s = Solver::with_options(SolverOptions {
+            garbage_frac: 0.0, // collect on any waste
+            ..SolverOptions::default()
+        });
+        for _ in 0..10 {
+            s.new_var();
+        }
+        // Allocated first, so that removing them shifts everything after them.
+        let doomed = add_learnt(&mut s, &[6, 7, 8], 0.0);
+        let doomed2 = add_learnt(&mut s, &[8, 9, 10], 0.0);
+        assert!(s.add_clause(&[-1, 2].map(l)));
+        assert!(s.add_clause(&[-2, 3].map(l)));
+        assert!(s.add_clause(&[-3, -1, 4].map(l)));
+        assert!(s.add_clause(&[5, 6, 7].map(l)));
+        let kept = add_learnt(&mut s, &[-4, 5, 9], 3.0);
+
+        s.new_decision_level();
+        s.unchecked_enqueue(l(1), None);
+        s.new_decision_level();
+        s.unchecked_enqueue(l(-5), None);
+        assert_eq!(s.propagate(), None);
+        // x2, x3, x4 at level 1; ¬x5 decided, then `kept` implies x9 at level 2.
+        let before: Vec<(Lit, Vec<Lit>)> = s
+            .trail
+            .iter()
+            .filter_map(|&p| s.reason[p.var().index()].map(|r| (p, s.ca.lits(r).to_vec())))
+            .collect();
+        assert_eq!(before.len(), 4);
+        assert!(s.locked(kept));
+
+        s.reduce_db();
+        assert_eq!(s.stats().gcs, 1, "the waste triggers a collection");
+        assert_eq!(s.ca.wasted(), 0);
+        assert_eq!(learnt_set(&s), vec![vec![-4, 5, 9]]);
+        let _ = (doomed, doomed2);
+        let after: Vec<(Lit, Vec<Lit>)> = s
+            .trail
+            .iter()
+            .filter_map(|&p| s.reason[p.var().index()].map(|r| (p, s.ca.lits(r).to_vec())))
+            .collect();
+        assert_eq!(after, before, "every reason survives with the same literals");
+        assert_ne!(s.learnts[0], kept, "the clause moved");
+        assert!(s.locked(s.learnts[0]));
+        assert_watch_invariant(&s);
+
+        // The solver still works on the compacted arena.
+        s.cancel_until(0);
+        assert_eq!(s.solve(), SolveResult::Sat);
     }
 }

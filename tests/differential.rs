@@ -11,33 +11,12 @@
 
 mod common;
 
-use common::{SplitMix64, bool_model, load, random_3sat};
-use minisat_rs::{Cnf, SolveResult, check_model, reference};
-use splr::{Certificate, SolverError};
+use common::{SplitMix64, bool_model, load, random_3sat, splr_is_sat};
+use minisat_rs::{SolveResult, check_model, reference};
 
 /// Base seed; instance `i` uses seed `BASE_SEED + i`, so every instance is
 /// reproducible on its own.
 const BASE_SEED: u64 = 0x5EED_2026_1127_0000;
-
-/// SAT/UNSAT according to splr. Trivially-UNSAT inputs may surface as errors.
-fn splr_is_sat(cnf: &Cnf) -> bool {
-    match Certificate::try_from(cnf.to_dimacs_vecs()) {
-        Ok(Certificate::SAT(lits)) => {
-            let mut model = vec![false; cnf.num_vars];
-            for d in lits {
-                let v = d.unsigned_abs() as usize - 1;
-                if v < model.len() {
-                    model[v] = d > 0;
-                }
-            }
-            assert_eq!(check_model(cnf, &model), Ok(()), "splr returned a bad model");
-            true
-        }
-        Ok(Certificate::UNSAT) => false,
-        Err(SolverError::EmptyClause) | Err(SolverError::RootLevelConflict(_)) | Err(SolverError::Inconsistent) => false,
-        Err(e) => panic!("splr failed: {e:?}"),
-    }
-}
 
 /// Seeds of the 60–100-variable set start here, disjoint from the small set.
 const LARGE_BASE_SEED: u64 = 0x5EED_2026_1127_8000;

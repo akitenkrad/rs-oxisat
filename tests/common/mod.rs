@@ -1,7 +1,8 @@
 //! Shared test helpers: a deterministic PRNG and a random 3-SAT generator.
 #![allow(dead_code)]
 
-use minisat_rs::{Cnf, Lit, Solver, Var};
+use minisat_rs::{Cnf, Lit, Solver, SolverOptions, Var, check_model};
+use splr::{Certificate, SolverError};
 
 /// SplitMix64 (Steele, Lea, Flood 2014). Deterministic across platforms.
 pub struct SplitMix64(u64);
@@ -52,7 +53,12 @@ pub fn random_3sat(num_vars: usize, num_clauses: usize, seed: u64) -> Cnf {
 
 /// Loads a `Cnf` into a fresh `Solver`.
 pub fn load(cnf: &Cnf) -> Solver {
-    let mut s = Solver::new();
+    load_with(cnf, SolverOptions::default())
+}
+
+/// Loads a `Cnf` into a fresh `Solver` with the given options.
+pub fn load_with(cnf: &Cnf, opts: SolverOptions) -> Solver {
+    let mut s = Solver::with_options(opts);
     for _ in 0..cnf.num_vars {
         s.new_var();
     }
@@ -67,4 +73,35 @@ pub fn load(cnf: &Cnf) -> Solver {
 /// Solver model as plain booleans (`Undef` -> false).
 pub fn bool_model(s: &Solver) -> Vec<bool> {
     s.model().iter().map(|&v| v == minisat_rs::LBool::True).collect()
+}
+
+/// Options that make restarts, `reduce_db` and garbage collection happen
+/// constantly, to exercise those code paths on small instances.
+pub fn aggressive_options() -> SolverOptions {
+    SolverOptions {
+        garbage_frac: 0.0,
+        restart_first: 1,
+        learntsize_factor: 0.01,
+        ..SolverOptions::default()
+    }
+}
+
+/// SAT/UNSAT according to splr. Trivially-UNSAT inputs may surface as errors.
+pub fn splr_is_sat(cnf: &Cnf) -> bool {
+    match Certificate::try_from(cnf.to_dimacs_vecs()) {
+        Ok(Certificate::SAT(lits)) => {
+            let mut model = vec![false; cnf.num_vars];
+            for d in lits {
+                let v = d.unsigned_abs() as usize - 1;
+                if v < model.len() {
+                    model[v] = d > 0;
+                }
+            }
+            assert_eq!(check_model(cnf, &model), Ok(()), "splr returned a bad model");
+            true
+        }
+        Ok(Certificate::UNSAT) => false,
+        Err(SolverError::EmptyClause) | Err(SolverError::RootLevelConflict(_)) | Err(SolverError::Inconsistent) => false,
+        Err(e) => panic!("splr failed: {e:?}"),
+    }
 }

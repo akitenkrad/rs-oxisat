@@ -79,8 +79,10 @@ fn solver_is_reusable_after_solve() {
     assert!(s.add_clause(&[l(1), l(2), l(3)]));
     assert!(s.add_clause(&[l(-1), l(2)]));
     assert_eq!(s.solve(), SolveResult::Sat);
-    // Lowest variable false first: x1 = F, x2 = F forces x3.
-    assert_eq!(s.model(), &[LBool::False, LBool::False, LBool::True]);
+    // VSIDS with all activities 0 (phase 4): the order heap yields x1, then x3
+    // (`remove_min` moves the last element to the root and equal keys do not
+    // percolate), each assigned false; x1 = F, x3 = F forces x2.
+    assert_eq!(s.model(), &[LBool::False, LBool::True, LBool::False]);
 
     // Back at level 0: more clauses can be added, including units, and a new
     // variable can be created.
@@ -88,19 +90,23 @@ fn solver_is_reusable_after_solve() {
     let x4 = s.new_var();
     assert!(s.add_clause(&[x4.neg_lit(), l(1)]));
     assert_eq!(s.solve(), SolveResult::Sat);
-    assert_eq!(s.model(), &[LBool::False, LBool::True, LBool::False, LBool::False]);
     let m: Vec<bool> = s.model().iter().map(|&v| v == LBool::True).collect();
     let cnf = parse_str("p cnf 4 4\n1 2 3 0\n-1 2 0\n-3 0\n-4 1 0\n").unwrap();
     assert_eq!(check_model(&cnf, &m), Ok(()));
+    // The branching order depends on the VSIDS heap, so only the forced values are fixed.
+    assert_eq!(s.model()[2], LBool::False, "x3 is a unit");
 
-    // Solve twice with nothing new: same answer.
+    // Solve twice with nothing new: still a model.
     assert_eq!(s.solve(), SolveResult::Sat);
-    assert_eq!(s.model(), &[LBool::False, LBool::True, LBool::False, LBool::False]);
+    let m: Vec<bool> = s.model().iter().map(|&v| v == LBool::True).collect();
+    assert_eq!(check_model(&cnf, &m), Ok(()));
 
-    // Now make it UNSAT through search (no unit clauses): x2 must be true, and
-    // (¬x2 ∨ x4), (¬x4 ∨ ¬x2) contradict it.
-    assert!(s.add_clause(&[l(-2), l(4)]));
-    assert!(s.add_clause(&[l(-4), l(-2)]));
+    // Now make it UNSAT (no unit clauses): x2 must be true, and (¬x2 ∨ x4),
+    // (¬x4 ∨ ¬x2) contradict it. Whether `add_clause` already sees this depends on
+    // whether the previous searches learnt the unit x2, which depends on the VSIDS
+    // branching order; either way `solve` must report UNSAT.
+    let ok = s.add_clause(&[l(-2), l(4)]) && s.add_clause(&[l(-4), l(-2)]);
+    assert_eq!(ok, s.okay());
     assert_eq!(s.solve(), SolveResult::Unsat);
     assert!(s.model().is_empty());
     assert!(!s.add_clause(&[l(1), l(2)]), "UNSAT is sticky");

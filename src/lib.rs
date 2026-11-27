@@ -7,15 +7,20 @@
 //! and chronological-backtracking DPLL.
 //! Phase 3 makes the search CDCL: first-UIP clause learning and non-chronological
 //! backjumping, ported from MiniSat 2.2's `analyze` and `search`.
+//! Phase 4 adds VSIDS branching over a binary heap ([`heap`]), Luby restarts,
+//! learnt-clause database reduction, top-level simplification and arena garbage
+//! collection, ported from MiniSat 2.2's `core/Solver.cc` ([`SolverOptions`]).
 
 pub mod check;
 pub mod clause;
 pub mod dimacs;
+pub mod heap;
 pub mod reference;
 pub mod solver;
+mod sort;
 pub mod types;
 
 pub use check::check_model;
 pub use dimacs::{Cnf, ParseError, ParseErrorKind, ParseWarning};
-pub use solver::{SolveResult, Solver, Stats};
+pub use solver::{SolveResult, Solver, SolverOptions, Stats};
 pub use types::{LBool, Lit, Var};

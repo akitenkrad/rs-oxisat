@@ -158,3 +158,128 @@ negation of the UIP literal before the conflict can recur. Backjumping then undo
 every level that played no part in the conflict, up to the second-highest level of the
 learnt clause, where the clause becomes unit and asserts its literal at once. Levels in
 between, whose decisions were irrelevant, are not re-explored one flip at a time.
+
+## Phase 4: VSIDS, restarts, clause-database reduction and garbage collection
+
+Phase 4 ports the rest of MiniSat 2.2's core search (`core/Solver.cc`, `mtl/Heap.h`,
+`mtl/Sort.h`) with MiniSat's default options (`SolverOptions::default()`):
+
+- **VSIDS**: variable activities bumped in `analyze`, decayed by `var_decay = 0.95` per
+  conflict, rescaled above `1e100`; branching takes the most active unassigned variable from
+  a binary heap whose tie behaviour matches `mtl/Heap.h`. The polarity is still MiniSat's
+  default (negative literal first); phase saving comes in phase 5.
+- **Luby restarts**: `search` is called with a conflict budget of `luby(2, i) * 100`.
+- **Learnt-clause reduction** (`reduceDB`): clause activities (`f32`, bumped in `analyze`,
+  decayed by `clause_decay = 0.999`), a learnt-clause limit starting at a third of the
+  problem clauses and growing by 1.1× on a 100 × 1.5ⁿ conflict schedule; when exceeded, the
+  less active half of the non-binary, unlocked learnt clauses is removed.
+- **Top-level simplification** (`simplify`): at level 0, learnt and problem clauses
+  satisfied by level-0 assignments are removed.
+- **Garbage collection**: removed clauses are detached lazily (dirty watch lists) and their
+  arena words counted as wasted; above 20 % waste the arena is compacted by relocating every
+  live clause (`relocAll`).
+
+Clause minimisation, phase saving and random decisions are not implemented yet.
+
+### Setup
+
+Same machine and compiler as before (Apple M4 Pro, `rustc 1.99.0 (b940084d7 2026-09-28)`).
+`uf250-1065` (100 SAT) and `uuf250-1065` (100 UNSAT) were fetched with
+`scripts/fetch-satlib.sh uf250-1065 uuf250-1065`.
+
+```bash
+cargo run --release --example cdcl_bench -- bench/satlib/uf100-430
+cargo run --release --example cdcl_bench -- bench/satlib/uuf100-430
+cargo run --release --example cdcl_bench -- bench/satlib/uf250-1065
+cargo run --release --example cdcl_bench -- bench/satlib/uuf250-1065
+cargo run --release --example cdcl_bench -- bench/satlib/uuf100-430 no-restarts   # ablations
+cargo run --release --example cdcl_bench -- bench/satlib/uuf100-430 no-reduce
+cargo run --release --example cdcl_bench -- bench/satlib/uuf100-430 geometric
+```
+
+`cdcl_bench` times `Solver` construction + `add_clause` + `solve` per file (single runs),
+and now also reports the restart / reduction / GC counters and the slowest instance.
+
+### uf100-430 and uuf100-430: phase 3 vs phase 4
+
+The phase-3 rows are the numbers recorded in the phase-3 section above.
+
+| set | solver | total time (ms) | decisions | conflicts | propagations |
+|---|---|---:|---:|---:|---:|
+| uf100-430 | phase 3 (CDCL, fixed order) | 3206.8 | 1239062 | 954088 | 21872432 |
+| uf100-430 | phase 4 (VSIDS, Luby, reduceDB) | 673.9 | 297529 | 233109 | 5587328 |
+| uuf100-430 | phase 3 (CDCL, fixed order) | 10111.0 | 3163808 | 2555499 | 57077145 |
+| uuf100-430 | phase 4 (VSIDS, Luby, reduceDB) | 1396.5 | 593956 | 499639 | 11602523 |
+
+Phase 4 needs 4.1× fewer conflicts on uf100-430 and 5.1× fewer on uuf100-430, and is
+4.8× / 7.2× faster. The average learnt clause shrinks from 11.05 to 8.51 literals (uf100)
+and from 10.51 to 7.88 (uuf100). Model check: 0 bad models.
+
+| set | restarts | reduce_dbs | removed learnts | GCs | slowest instance (ms) |
+|---|---:|---:|---:|---:|---:|
+| uf100-430 | 1502 | 1175 | 125706 | 1439 | 3.7 (`uf100-0731.cnf`) |
+| uuf100-430 | 3370 | 2617 | 389007 | 4320 | 3.3 (`uuf100-0950.cnf`) |
+
+### uf250-1065 and uuf250-1065
+
+| set | total time (ms) | decisions | conflicts | propagations | avg learnt size | max time per instance (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| uf250-1065 (100 SAT) | 101688.1 | 18200602 | 15054471 | 667612174 | 17.97 | 6025.0 (`uf250-07.cnf`) |
+| uuf250-1065 (100 UNSAT) | 398348.0 | 68324246 | 56790225 | 2501476006 | 17.93 | 16210.8 (`uuf250-046.cnf`) |
+
+| set | restarts | reduce_dbs | removed learnts | GCs |
+|---|---:|---:|---:|---:|
+| uf250-1065 | 36023 | 20771 | 14944430 | 20793 |
+| uuf250-1065 | 120229 | 63891 | 56688867 | 64583 |
+
+`scripts/check-satlib.sh`, which times each run of the release binary (parsing and process
+start-up included), gives the same picture:
+
+```text
+bench/satlib/uf20-91: expected sat: pass 1000/1000, fail 0 (total 3.60s, max 0.159s: uf20-01.cnf)
+bench/satlib/uf50-218: expected sat: pass 1000/1000, fail 0 (total 3.60s, max 0.148s: uf50-01.cnf)
+bench/satlib/uuf50-218: expected unsat: pass 1000/1000, fail 0 (total 3.74s, max 0.148s: uuf50-01.cnf)
+bench/satlib/uf100-430: expected sat: pass 1000/1000, fail 0 (total 4.36s, max 0.161s: uf100-01.cnf)
+bench/satlib/uuf100-430: expected unsat: pass 1000/1000, fail 0 (total 5.18s, max 0.155s: uuf100-01.cnf)
+bench/satlib/uf250-1065: expected sat: pass 100/100, fail 0 (total 99.40s, max 6.035s: uf250-07.cnf)
+bench/satlib/uuf250-1065: expected unsat: pass 100/100, fail 0 (total 400.12s, max 16.507s: uuf250-046.cnf)
+```
+
+On the small sets the maximum is the first file of the directory: it is the cost of the
+first launch of the binary (about 0.15 s on macOS), not of solving. Every instance of
+uf250-1065 and uuf250-1065 is judged correctly, and the slowest takes 16.5 s.
+
+### Ablation on uuf100-430
+
+Each row changes one option from the defaults.
+
+| variant | total time (ms) | decisions | conflicts | restarts | reduce_dbs | removed learnts |
+|---|---:|---:|---:|---:|---:|---:|
+| defaults | 1396.5 | 593956 | 499639 | 3370 | 2617 | 389007 |
+| no restarts (`restart_first = i32::MAX`) | 1573.9 | 640910 | 553485 | 0 | 2981 | 441331 |
+| no reduction (`learntsize_factor = 1e9`) | 1380.9 | 568369 | 478509 | 3232 | 0 | 253937 |
+| geometric restarts (`luby_restart = false`) | 1316.5 | 570660 | 483768 | 2001 | 2329 | 372791 |
+
+With `learntsize_factor = 1e9` `reduce_db` never runs, but `simplify` still removes learnt
+clauses satisfied at level 0, hence the non-zero "removed learnts". Times are single runs,
+and the rows differ by at most about 20 % in time and 16 % in conflicts.
+
+### What each mechanism buys
+
+VSIDS is where almost all of the gain over phase 3 comes from. Bumping the variables met in
+conflict analysis and decaying the rest concentrates branching on the variables involved in
+recent conflicts, so successive conflicts share variables and the learnt clauses combine
+into short, strong ones; branching in a fixed index order ignores the conflicts entirely.
+Restarts let that focus move: after a restart the solver rebuilds the trail in the current
+activity order and keeps all its learnt clauses, which escapes early decisions that later
+turn out to be bad. On these small, uniform random instances the effect is modest (11 %
+more conflicts without restarts), and Luby is not better than geometric here; restarts
+matter more on structured instances with heavy-tailed run times. Learnt-clause reduction
+bounds the clause database: without it every learnt clause stays watched, and propagation
+slows down as the database grows. On 100-variable instances that run for a few hundred
+conflicts it hardly matters (and keeping everything is even slightly better here). Its
+purpose is the long runs: on uf250/uuf250, with hundreds of thousands of conflicts per
+instance, it keeps the database, and so the cost per propagation, bounded (the ablation was
+not run on those sets). Simplification removes clauses made permanently
+satisfied by level-0 units, and garbage collection returns the arena words of removed
+clauses, so memory follows the live database instead of everything ever learnt.

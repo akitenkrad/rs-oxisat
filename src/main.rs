@@ -88,6 +88,10 @@ fn run(cnf: &Cnf, warnings: &[dimacs::ParseWarning], parse_secs: f64, out: &mut 
     writeln!(out, "c conflicts:    {}", stats.conflicts)?;
     writeln!(out, "c learnts:      {}", stats.learnts)?;
     writeln!(out, "c learnt lits:  {}", stats.learnt_literals)?;
+    writeln!(out, "c restarts:     {}", stats.restarts)?;
+    writeln!(out, "c reduce dbs:   {}", stats.reduce_dbs)?;
+    writeln!(out, "c removed lrnt: {}", stats.removed_learnts)?;
+    writeln!(out, "c gcs:          {}", stats.gcs)?;
     writeln!(out, "c solve time:   {solve_secs:.6} s")?;
 
     match result {
