@@ -1,0 +1,18 @@
+[package]
+name = "rs-minisat"
+version = "0.1.0"
+edition = "2024"
+description = "A pure-Rust reimplementation of MiniSat 2.2 for learning and research"
+
+[lib]
+name = "minisat_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rs-minisat"
+path = "src/main.rs"
+
+[dependencies]
+
+[dev-dependencies]
+splr = "0.19"
