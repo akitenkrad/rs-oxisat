@@ -124,7 +124,9 @@ fn unit_clause_chain() {
     let mut s = load(&cnf);
     assert_eq!(s.solve(), SolveResult::Sat);
     assert_eq!(bool_model(&s), vec![true; n]);
-    assert_eq!(s.stats().decisions, 0);
+    // No branching literal, but MiniSat (and so `Solver`, since phase 5) counts
+    // the final `pickBranchLit` call that finds the model as a decision.
+    assert_eq!(s.stats().decisions, 1);
     assert_eq!(s.stats().propagations, n as u64);
     assert_eq!(check_model(&cnf, &bool_model(&s)), Ok(()));
 

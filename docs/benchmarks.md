@@ -283,3 +283,193 @@ instance, it keeps the database, and so the cost per propagation, bounded (the a
 not run on those sets). Simplification removes clauses made permanently
 satisfied by level-0 units, and garbage collection returns the arena words of removed
 clauses, so memory follows the live database instead of everything ever learnt.
+
+## Phase 5: the rest of the MiniSat 2.2 core, and exactness against C++ MiniSat
+
+Phase 5 ports the last pieces of MiniSat 2.2's `core/Solver.cc` and checks the result
+against the original C++ solver, instance by instance:
+
+- **Learnt-clause minimisation** (`ccmin_mode`, default 2): `analyze` now minimises the
+  first-UIP clause, either locally (mode 1: a literal goes if every other literal of its
+  reason is already in the clause or at level 0) or recursively (mode 2: `litRedundant`,
+  a depth-first walk over reason clauses using `analyze_stack`, `analyze_toclear` and the
+  32-bit `abstractLevel` filter). `max_literals` / `tot_literals` count the learnt literals
+  before / after minimisation, as in MiniSat.
+- **Phase saving** (`phase_saving`, default 2): `cancel_until` stores the sign of every
+  unassigned variable (mode 2), or only of those assigned after the last decision
+  (mode 1, MiniSat's `c > trail_lim.last()`), and `pick_branch_lit` uses it.
+- **Random decisions** (`random_var_freq` default 0, `random_seed` default 91648253,
+  `rnd_pol`, `rnd_init_act`): MiniSat's `drand` / `irand` generator and its exact call order
+  in `pickBranchLit` (one `drand` on every call, even with frequency 0; one more inside
+  `irand` when the random pick is tried; one for the polarity with `rnd_pol`). The stat
+  `rnd_decisions` counts random picks that were usable, as MiniSat does.
+- **Decisions are counted where MiniSat counts them**: before `pickBranchLit`, so the final
+  call that finds no unassigned variable is counted too (SAT answers have one more decision
+  than branching literals).
+- **The command-line path follows `core/Main.cc` and `core/Dimacs.h`**: variables are
+  created on demand up to the largest index seen (not the header's count), every clause is
+  passed to `add_clause` even after the formula became UNSAT, and `simplify()` is called
+  once before `solve()` (UNSAT there is reported without search). Variables declared in the
+  header but never used are unknown to the solver, as in MiniSat, and are printed as false
+  in the `v` lines. The binary also accepts MiniSat's search options with the same syntax
+  (`-ccmin-mode=1`, `-rnd-freq=0.05`, `-no-luby`, ...), so both solvers can be run with
+  identical settings.
+- `RS_MINISAT_TRACE=1` makes the solver print every decision, conflict, learnt clause and
+  restart to stderr, for locating a divergence.
+
+### Audit of phase 4 against the C++ source
+
+Phase 4 had ported three details from memory. Against `bench/minisat-2.2.0` they were
+already right:
+
+- `propagate` calls `watches.cleanAll()` once at its start and then reads `watches[p]`
+  (`operator[]`, not `lookup`); phase 4 does the same.
+- `mtl/Sort.h`: selection sort up to 15 elements, otherwise Hoare partitioning around
+  `array[size / 2]` with recursion on `[0, i)` and `[i, size)`; phase 4 matches line by
+  line.
+- `solve_` sets `max_learnts = nClauses() * learntsize_factor` (no lower bound; the
+  `min_learnts_lim` of later MiniSat versions does not exist in 2.2.0),
+  `learntsize_adjust_confl = 100` and `learntsize_adjust_cnt = 100` on every call;
+  phase 4 matches.
+
+The audit found these differences elsewhere (all fixed or documented in phase 5):
+
+| difference in phase 4 | effect | phase 5 |
+|---|---|---|
+| `decisions` counted after `pickBranchLit`, only for assigned literals | statistic only (SAT runs: one decision fewer) | counted before the call, as MiniSat |
+| CLI created the header's number of variables before adding clauses | unused declared variables would be decided on; `decisions` differs on such files | variables created on demand, as `readClause` |
+| CLI stopped adding clauses at the first `add_clause` failure | none on the answer; fewer variables known | every clause added, as `parse_DIMACS` |
+| CLI did not call `simplify()` before `solve()` | none on the counts (the first `simplify` inside `search` does the same work before the first decision) | called, as `Main.cc` |
+| `cancel_until` clears `reason[x]`; MiniSat leaves `vardata` as is | none: a reason is only read for assigned variables | kept (clearer invariant) |
+| `reloc_all` clears a reason that is neither relocated nor locked; MiniSat leaves it dangling | none: unreachable, `remove_clause` already clears a locked clause's reason | kept |
+| no `max_literals` | statistic only | added; `learnt_literals` = `tot_literals` |
+
+Not ported (outside the core search, or unused by `core/Main.cc`): assumptions and
+`analyzeFinal`, conflict / propagation budgets and `interrupt`, `progressEstimate` and the
+verbose progress table, `dec_vars` / `setDecisionVar` / `setPolarity`, `toDimacs`, and
+Main's CPU / memory limits, gzip input and result file.
+
+### The C++ reference
+
+- Source: MiniSat 2.2.0 (`niklasso/minisat`, tag `releases/2.2.0`), in `bench/minisat-2.2.0/`
+  (not committed; `bench/` is ignored).
+- Binary: the core solver `core/minisat_release`, built with `make r`, i.e. `-O3 -DNDEBUG`
+  (the static `make rs` does not link on macOS). The system C++ compiler is
+  `Apple clang version 15.0.0 (clang-1500.3.9.4)`.
+- Two compile fixes, no logic change (`bench/minisat-2.2.0.patch`):
+  1. `core/SolverTypes.h`: the default argument of `mkLit` moved from the `friend`
+     declaration to the definition (it does not compile as released with the current
+     compiler).
+  2. `utils/System.cc`: an Apple `memUsedPeak()` (returning `memUsed()`) was added, since
+     2.2.0 defines it for Linux and FreeBSD but not in the `__APPLE__` branch.
+- The C++ parser rejects SATLIB's `%` trailer, so both solvers read a copy of each file
+  with everything from the first `%` line removed (`sed '/^%/,$d'`).
+
+### Setup
+
+Apple M4 Pro, `rustc 1.99.0 (b940084d7 2026-09-28)`. Structured sets were fetched with the
+extended fetch script (a set name containing `/` is a path under SATLIB's
+`Benchmarks/SAT/`, as linked from <https://www.cs.ubc.ca/~hoos/SATLIB/benchm.html>):
+
+```bash
+scripts/fetch-satlib.sh GCP/flat200-479 PLANNING/Logistics/logistics \
+    PLANNING/BlocksWorld/blocksworld AIS/ais DIMACS/AIM/aim
+scripts/compare-minisat.sh bench/satlib/uuf250-1065                  # one set
+scripts/compare-minisat.sh bench/satlib/uf100-430 -ccmin-mode=1       # with options
+```
+
+`compare-minisat.sh` runs both binaries once, untimed, as a warm-up (the first launch of a
+freshly built binary on macOS costs 0.2–0.5 s), then runs each instance with the C++ solver
+and then with ours, sequentially, on an otherwise idle machine. It records answer,
+decisions, conflicts, propagations and wall time (process start-up and parsing included)
+in `bench/compare/<set>.tsv`. Times are single runs.
+
+### Comparison with C++ MiniSat 2.2.0 (default options)
+
+| set | instances | answer agreement | identical conflicts | identical decisions | identical propagations | conflicts C++ | conflicts Rust | time C++ (s) | time Rust (s) | Rust / C++ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| uf20-91 | 1000 | 1000 | 1000 | 1000 | 1000 | 5691 | 5691 | 3.831 | 3.816 | 0.996 |
+| uf50-218 | 1000 | 1000 | 1000 | 1000 | 1000 | 29026 | 29026 | 4.248 | 4.146 | 0.976 |
+| uuf50-218 | 1000 | 1000 | 1000 | 1000 | 1000 | 63092 | 63092 | 3.987 | 3.927 | 0.985 |
+| uf100-430 | 1000 | 1000 | 1000 | 1000 | 1000 | 217308 | 217308 | 4.127 | 4.219 | 1.022 |
+| uuf100-430 | 1000 | 1000 | 1000 | 1000 | 1000 | 479688 | 479688 | 4.725 | 5.040 | 1.067 |
+| uf250-1065 | 100 | 100 | 100 | 100 | 100 | 11067356 | 11067356 | 49.047 | 67.791 | 1.382 |
+| uuf250-1065 | 100 | 100 | 100 | 100 | 100 | 46917179 | 46917179 | 218.371 | 304.379 | 1.394 |
+| flat200-479 (GCP) | 100 | 100 | 100 | 100 | 100 | 76719 | 76719 | 1.000 | 1.071 | 1.071 |
+| logistics (planning) | 4 | 4 | 4 | 4 | 4 | 653 | 653 | 0.023 | 0.027 | 1.182 |
+| blocksworld (planning) | 7 | 7 | 7 | 7 | 7 | 2709 | 2709 | 0.084 | 0.109 | 1.299 |
+| ais (all-interval series) | 4 | 4 | 4 | 4 | 4 | 201 | 201 | 0.017 | 0.017 | 1.014 |
+| aim (DIMACS, 48 SAT / 24 UNSAT) | 72 | 72 | 72 | 72 | 72 | 3523 | 3523 | 0.260 | 0.266 | 1.023 |
+
+On all 5,387 instances the answer, the number of conflicts, the number of decisions and the
+number of propagations are identical. Total decisions also agree on every set (e.g.
+uuf250-1065: 56486406 on both sides; flat200-479: 104452), and so do total propagations
+(uuf250-1065: 2085738855; uf250-1065: 495428022).
+
+The same check with non-default options, passed identically to both binaries, on
+uuf50-218, uf100-430, flat200-479 and aim (2,172 instances per row):
+
+| options | answer agreement | identical conflicts / decisions / propagations |
+|---|---:|---:|
+| `-ccmin-mode=0` | 2172 / 2172 | 2172 / 2172 |
+| `-ccmin-mode=1` | 2172 / 2172 | 2172 / 2172 |
+| `-phase-saving=0` | 2172 / 2172 | 2172 / 2172 |
+| `-phase-saving=1` | 2172 / 2172 | 2172 / 2172 |
+| `-rnd-freq=0.05` | 2172 / 2172 | 2172 / 2172 |
+| `-rnd-freq=0.05 -rnd-seed=12345 -rnd-init` | 2172 / 2172 | 2172 / 2172 |
+| `-no-luby` | 2172 / 2172 | 2172 / 2172 |
+
+(On `flat200-1.cnf` with the random options, both report 907 decisions, 37 of them random:
+MiniSat prints "4.08 % random".) `rnd_pol` has no command-line option in MiniSat and was
+not compared.
+
+On the sets that take a few milliseconds per instance, the time is dominated by process
+start-up and both solvers are within a few per cent. On uf250-1065 and uuf250-1065, where
+the search dominates, our solver takes about 1.39× as long as the C++ one for the same
+search.
+
+### Phase 4 → phase 5 on uf250-1065 and uuf250-1065
+
+The phase-4 rows are the numbers recorded in the phase-4 section (`cdcl_bench` counts and
+`check-satlib.sh` wall time); the phase-5 counts are the totals from `compare-minisat.sh`,
+the time from `check-satlib.sh` below.
+
+| set | phase | decisions | conflicts | propagations | wall time (s) |
+|---|---|---:|---:|---:|---:|
+| uf250-1065 | 4 | 18200602 | 15054471 | 667612174 | 99.40 |
+| uf250-1065 | 5 | 13440333 | 11067356 | 495428022 | 68.15 |
+| uuf250-1065 | 4 | 68324246 | 56790225 | 2501476006 | 400.12 |
+| uuf250-1065 | 5 | 56486406 | 46917179 | 2085738855 | 307.61 |
+
+With both features switched off (`-ccmin-mode=0 -phase-saving=0`), phase 5 reproduces the
+phase-4 search exactly: on uuf100-430 it gives 499639 conflicts and 593956 decisions, the phase-4 totals (UNSAT
+set, so the new decision counting adds nothing).
+
+Minimisation and phase saving cut conflicts by 26.5 % on uf250-1065 and 17.4 % on
+uuf250-1065. (Phase-5 decisions on uf250-1065 include the 100 final `pickBranchLit` calls
+of the new counting; on the UNSAT set there are none.)
+
+`scripts/check-satlib.sh` on the random sets (release binary, every verdict checked):
+
+```text
+bench/satlib/uf20-91: expected sat: pass 1000/1000, fail 0 (total 3.24s, max 0.127s: uf20-01.cnf)
+bench/satlib/uf50-218: expected sat: pass 1000/1000, fail 0 (total 3.07s, max 0.140s: uf50-01.cnf)
+bench/satlib/uuf50-218: expected unsat: pass 1000/1000, fail 0 (total 3.09s, max 0.136s: uuf50-01.cnf)
+bench/satlib/uf100-430: expected sat: pass 1000/1000, fail 0 (total 3.67s, max 0.147s: uf100-01.cnf)
+bench/satlib/uuf100-430: expected unsat: pass 1000/1000, fail 0 (total 4.54s, max 0.135s: uuf100-01.cnf)
+bench/satlib/uf250-1065: expected sat: pass 100/100, fail 0 (total 68.15s, max 3.627s: uf250-011.cnf)
+bench/satlib/uuf250-1065: expected unsat: pass 100/100, fail 0 (total 307.61s, max 8.129s: uuf250-087.cnf)
+```
+
+The slowest instance went from 16.5 s (phase 4, `uuf250-046.cnf`) to 8.1 s.
+
+### Remaining divergences
+
+- **Search counts: none.** No instance differs in conflicts, decisions or propagations, with
+  default options or with any of the option sets above, so no C++-side trace was needed.
+- **Run time on the 250-variable sets (≈ 1.39×): hypothesis, not profiled.** The search is
+  the same, so the gap is per-operation cost. Likely contributors are bounds-checked
+  indexing in `propagate` and the clause arena (`Vec<u32>` words read through slices),
+  `Option<CRef>` reasons and `Option<usize>` heap indices instead of MiniSat's packed
+  sentinels, and taking each watch list out of its vector with `mem::take` in `propagate`.
+  None of this has been measured.

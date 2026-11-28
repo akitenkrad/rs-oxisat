@@ -7,15 +7,17 @@
 //! - unit propagation uses two watched literals with blockers, a faithful port of
 //!   MiniSat 2.2's `Solver::propagate`; removed clauses are detached lazily, as
 //!   MiniSat's `OccLists` do (the watch lists are "smudged" and cleaned later);
-//! - search is CDCL with first-UIP learning (MiniSat's `analyze`, without clause
-//!   minimisation), non-chronological backjumping, VSIDS branching over a binary
-//!   heap ([`crate::heap`]), Luby restarts, learnt-clause database reduction
-//!   (`reduceDB`) and top-level simplification (`simplify`), all ported from
-//!   MiniSat 2.2's `core/Solver.cc`.
+//! - search is CDCL with first-UIP learning and learnt-clause minimisation
+//!   (MiniSat's `analyze` with `ccmin_mode` 0/1/2, `litRedundant`, `abstractLevel`),
+//!   non-chronological backjumping, VSIDS branching over a binary heap
+//!   ([`crate::heap`]) with phase saving and optional random decisions
+//!   (`pickBranchLit`, `drand`, `irand`), Luby restarts, learnt-clause database
+//!   reduction (`reduceDB`) and top-level simplification (`simplify`), all ported
+//!   from MiniSat 2.2's `core/Solver.cc` (phase 5 completed the core).
 //!
-//! Not yet (phase 5): learnt-clause minimisation, phase saving, random decisions.
-//! The decision polarity is fixed at MiniSat's default (`polarity[v] = true`, i.e.
-//! the negative literal is tried first).
+//! Setting the environment variable `RS_MINISAT_TRACE=1` when a solver is created
+//! makes it print every decision, conflict and learnt clause to stderr (see
+//! [`Solver::with_options`]).
 
 use crate::clause::{CRef, ClauseAllocator};
 use crate::heap::Heap;
@@ -39,10 +41,15 @@ pub struct Stats {
     /// branch is not a decision; [`Solver`] has no flipped branches (a literal
     /// asserted by a learnt clause is an implication, not a decision).
     ///
-    /// MiniSat increments `decisions` before calling `pickBranchLit`, so it also
-    /// counts the final call that finds no unassigned variable; [`Solver`] counts
-    /// only branching literals actually assigned.
+    /// Since phase 5 [`Solver`] counts exactly where MiniSat's `search` does: it
+    /// increments `decisions` *before* calling `pickBranchLit`, so the final call
+    /// that finds no unassigned variable (and reports a model) is counted too. A
+    /// SAT answer therefore has one more decision than branching literals assigned.
     pub decisions: u64,
+    /// [`Solver`] only: decisions on a variable picked at random (MiniSat's
+    /// `rnd_decisions`: incremented when the random pick is an unassigned decision
+    /// variable, even though it is a subset of `decisions`).
+    pub rnd_decisions: u64,
     /// Unit-propagation work.
     ///
     /// - [`Solver`]: as MiniSat, the number of literals dequeued from the trail by
@@ -67,9 +74,15 @@ pub struct Stats {
     /// [`crate::reference`].
     pub learnts: u64,
     /// [`Solver`] only: total number of literals over all learnt clauses, units
-    /// included (MiniSat's `tot_literals`; without minimisation, MiniSat's
-    /// `max_literals` would be the same). Always 0 for [`crate::reference`].
+    /// included, after minimisation. Equal to `tot_literals`; kept for
+    /// compatibility. Always 0 for [`crate::reference`].
     pub learnt_literals: u64,
+    /// [`Solver`] only: MiniSat's `max_literals`, the total length of the learnt
+    /// clauses *before* minimisation (the first-UIP clauses).
+    pub max_literals: u64,
+    /// [`Solver`] only: MiniSat's `tot_literals`, the total length of the learnt
+    /// clauses *after* minimisation.
+    pub tot_literals: u64,
     /// [`Solver`] only: number of restarts, i.e. calls to `search` that hit their
     /// conflict budget and returned undecided. (MiniSat's `starts` counts calls to
     /// `search`, which is `restarts + 1` per decided `solve`.)
@@ -84,15 +97,31 @@ pub struct Stats {
 }
 
 /// Tuning parameters, with MiniSat 2.2's defaults (see [`SolverOptions::default`]).
-///
-/// Learnt-clause minimisation, phase saving and random decisions are not
-/// implemented yet, so their options do not exist yet.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SolverOptions {
     /// Variable activity decay factor (`-var-decay`, default 0.95).
     pub var_decay: f64,
     /// Clause activity decay factor (`-cla-decay`, default 0.999).
     pub clause_decay: f64,
+    /// Frequency with which the decision heuristic tries a random variable
+    /// (`-rnd-freq`, default 0).
+    pub random_var_freq: f64,
+    /// Initial seed of MiniSat's pseudo-random generator ([`drand`]; `-rnd-seed`,
+    /// default 91648253). Must be a positive integer value below 2147483647 for
+    /// the generator to behave as MiniSat's.
+    pub random_seed: f64,
+    /// Learnt-clause minimisation (`-ccmin-mode`): 0 = none, 1 = basic (local),
+    /// 2 = deep (recursive, `litRedundant`). Default 2.
+    pub ccmin_mode: i32,
+    /// Phase saving (`-phase-saving`): 0 = none, 1 = limited (only literals of the
+    /// last decision level, after its decision), 2 = full. Default 2.
+    pub phase_saving: i32,
+    /// Pick decision polarities at random (MiniSat's `rnd_pol`, default false; no
+    /// command-line option in MiniSat).
+    pub rnd_pol: bool,
+    /// Initialise variable activities with a small random value (`-rnd-init`,
+    /// default false).
+    pub rnd_init_act: bool,
     /// Use the Luby restart sequence (`-luby`, default true); otherwise geometric.
     pub luby_restart: bool,
     /// The base restart interval in conflicts (`-rfirst`, default 100).
@@ -118,6 +147,12 @@ impl Default for SolverOptions {
         SolverOptions {
             var_decay: 0.95,
             clause_decay: 0.999,
+            random_var_freq: 0.0,
+            random_seed: 91648253.0,
+            ccmin_mode: 2,
+            phase_saving: 2,
+            rnd_pol: false,
+            rnd_init_act: false,
             luby_restart: true,
             restart_first: 100,
             restart_inc: 2.0,
@@ -137,6 +172,33 @@ impl Default for SolverOptions {
 pub struct Watcher {
     pub cref: CRef,
     pub blocker: Lit,
+}
+
+/// MiniSat's `Solver::drand`: a Park–Miller style multiplicative congruential
+/// generator kept in a `double`. Advances `seed` and returns a value in `[0, 1)`.
+///
+/// For an integer-valued seed in `(0, 2147483647)` every step is exact in `f64`
+/// (`seed * 1389796 < 2^52`), so the sequence is bit-identical to the C++ one,
+/// with or without fused multiply-add.
+#[inline]
+pub fn drand(seed: &mut f64) -> f64 {
+    *seed *= 1389796.0;
+    // C++ `(int)` truncates towards zero; the quotient is below 1389796 here.
+    let q = (*seed / 2147483647.0) as i32;
+    *seed -= q as f64 * 2147483647.0;
+    *seed / 2147483647.0
+}
+
+/// MiniSat's `Solver::irand`: a random integer in `[0, size)`.
+#[inline]
+pub fn irand(seed: &mut f64, size: i32) -> i32 {
+    (drand(seed) * size as f64) as i32
+}
+
+/// MiniSat's `abstractLevel`: one bit out of 32 standing for decision level `level`.
+#[inline]
+pub fn abstract_level(level: u32) -> u32 {
+    1u32 << (level & 31)
 }
 
 /// MiniSat's `luby(y, x)`: the `x`-th element (0-based) of the Luby sequence
@@ -249,7 +311,7 @@ pub struct Solver {
     /// Unassigned decision variables ordered by activity (MiniSat's `order_heap`).
     order_heap: Heap,
     /// Preferred sign of each variable when branching (`true` = negative literal).
-    /// Always `true` in this phase (MiniSat's default; no phase saving).
+    /// Starts `true` (MiniSat's default); phase saving updates it in `cancel_until`.
     polarity: Vec<bool>,
     /// Whether each variable may be branched on. Always `true` in this phase.
     decision: Vec<bool>,
@@ -264,9 +326,20 @@ pub struct Solver {
     learntsize_adjust_confl: f64,
     learntsize_adjust_cnt: i32,
 
+    /// The state of MiniSat's random generator ([`drand`]), seeded from
+    /// `SolverOptions::random_seed`.
+    random_seed: f64,
+
     // Conflict analysis.
     /// Per-variable mark used by `analyze`; all `false` between calls.
     seen: Vec<bool>,
+    /// MiniSat's `analyze_stack` (work list of `lit_redundant`).
+    analyze_stack: Vec<Lit>,
+    /// MiniSat's `analyze_toclear`: the variables whose `seen` mark `analyze` must clear.
+    analyze_toclear: Vec<Lit>,
+
+    /// Print decisions, conflicts and learnt clauses to stderr (`RS_MINISAT_TRACE=1`).
+    trace: bool,
 }
 
 impl Default for Solver {
@@ -306,7 +379,18 @@ impl Solver {
     }
 
     /// A solver with the given options.
+    ///
+    /// If the environment variable `RS_MINISAT_TRACE` is `1` at this point, the
+    /// solver prints one line to stderr per event, for comparing runs:
+    ///
+    /// - `d <decisions> <level> <lit>`: a decision (DIMACS literal), with the value
+    ///   of `stats.decisions` and the new decision level;
+    /// - `c <conflicts> <level>`: a conflict at that decision level;
+    /// - `l <bt_level> <lits...>`: the learnt clause (after minimisation, asserting
+    ///   literal first) and the backjump level;
+    /// - `r <restarts>`: a restart.
     pub fn with_options(opts: SolverOptions) -> Solver {
+        let trace = std::env::var_os("RS_MINISAT_TRACE").is_some_and(|v| v == "1");
         Solver {
             opts,
             ok: true,
@@ -338,7 +422,11 @@ impl Solver {
             max_learnts: 0.0,
             learntsize_adjust_confl: 0.0,
             learntsize_adjust_cnt: 0,
+            random_seed: opts.random_seed,
             seen: Vec::new(),
+            analyze_stack: Vec::new(),
+            analyze_toclear: Vec::new(),
+            trace,
         }
     }
 
@@ -348,7 +436,8 @@ impl Solver {
     }
 
     /// Creates a fresh variable (MiniSat's `newVar()` with the default sign and
-    /// `dvar = true`): activity 0, polarity `true`, inserted into the order heap.
+    /// `dvar = true`): activity 0 (or `drand(seed) * 0.00001` with
+    /// `rnd_init_act`), polarity `true`, inserted into the order heap.
     pub fn new_var(&mut self) -> Var {
         let v = Var(u32::try_from(self.assigns.len()).expect("too many variables"));
         assert!(v.0 < u32::MAX / 2, "too many variables");
@@ -359,7 +448,12 @@ impl Solver {
         self.assigns.push(LBool::Undef);
         self.level.push(0);
         self.reason.push(None);
-        self.activity.push(0.0);
+        let act = if self.opts.rnd_init_act {
+            drand(&mut self.random_seed) * 0.00001
+        } else {
+            0.0
+        };
+        self.activity.push(act);
         self.seen.push(false);
         self.polarity.push(true);
         self.decision.push(true);
@@ -465,7 +559,12 @@ impl Solver {
             curr_restarts += 1;
             match status {
                 Some(s) => break s,
-                None => self.stats.restarts += 1,
+                None => {
+                    self.stats.restarts += 1;
+                    if self.trace {
+                        eprintln!("r {}", self.stats.restarts);
+                    }
+                }
             }
         };
 
@@ -725,15 +824,26 @@ impl Solver {
     /// Undoes every assignment above decision level `level` and puts the
     /// unassigned variables back into the order heap, walking the trail from the
     /// end as MiniSat's `cancelUntil` does. Watch lists are left as they are.
+    ///
+    /// Phase saving, as MiniSat: with `phase_saving == 2` every unassigned
+    /// variable remembers the sign it had; with `phase_saving == 1` only those
+    /// assigned strictly after the decision of the current (highest) level, i.e.
+    /// at trail positions `c > trail_lim.last()`.
     fn cancel_until(&mut self, level: usize) {
         if self.decision_level() <= level {
             return;
         }
         let lim = self.trail_lim[level];
+        let last_lim = *self.trail_lim.last().expect("decision level > 0");
+        let phase_saving = self.opts.phase_saving;
         for c in (lim..self.trail.len()).rev() {
-            let x = self.trail[c].var();
+            let p = self.trail[c];
+            let x = p.var();
             self.assigns[x.index()] = LBool::Undef;
             self.reason[x.index()] = None;
+            if phase_saving > 1 || (phase_saving == 1 && c > last_lim) {
+                self.polarity[x.index()] = p.sign();
+            }
             self.insert_var_order(x);
         }
         self.qhead = lim;
@@ -741,10 +851,30 @@ impl Solver {
         self.trail_lim.truncate(level);
     }
 
-    /// MiniSat's `pickBranchLit` without random decisions: the unassigned decision
-    /// variable of highest activity, with its polarity (`true` = negative literal).
+    /// MiniSat's `pickBranchLit`: with probability `random_var_freq` a random
+    /// element of the order heap (left in the heap), otherwise — or if that one is
+    /// assigned or not a decision variable — the unassigned decision variable of
+    /// highest activity; then its saved polarity (`true` = negative literal), or a
+    /// random one with `rnd_pol`.
+    ///
+    /// The calls to [`drand`] are made in MiniSat's order: one on every call
+    /// (whatever `random_var_freq` is), one more inside [`irand`] when the random
+    /// pick is tried, and one for the polarity with `rnd_pol` when a variable is
+    /// returned.
     fn pick_branch_lit(&mut self) -> Option<Lit> {
         let mut next: Option<Var> = None;
+
+        // Random decision.
+        if drand(&mut self.random_seed) < self.opts.random_var_freq && !self.order_heap.is_empty() {
+            let i = irand(&mut self.random_seed, self.order_heap.len() as i32);
+            let v = self.order_heap.get(i as usize);
+            next = Some(v);
+            if self.assigns[v.index()].is_undef() && self.decision[v.index()] {
+                self.stats.rnd_decisions += 1;
+            }
+        }
+
+        // Activity based decision.
         while next.is_none_or(|v| !self.assigns[v.index()].is_undef() || !self.decision[v.index()]) {
             if self.order_heap.is_empty() {
                 return None;
@@ -752,7 +882,12 @@ impl Solver {
             next = Some(self.order_heap.remove_min(&self.activity));
         }
         let v = next.expect("loop exits with a variable");
-        Some(Lit::new(v, self.polarity[v.index()]))
+        let sign = if self.opts.rnd_pol {
+            drand(&mut self.random_seed) < 0.5
+        } else {
+            self.polarity[v.index()]
+        };
+        Some(Lit::new(v, sign))
     }
 
     /// Propagates all enqueued facts. Returns the conflicting clause, if any.
@@ -843,8 +978,8 @@ impl Solver {
         confl
     }
 
-    /// First-UIP conflict analysis: a line-by-line port of MiniSat 2.2's
-    /// `Solver::analyze` without the clause-minimisation (`ccmin`) step.
+    /// First-UIP conflict analysis with learnt-clause minimisation: a
+    /// line-by-line port of MiniSat 2.2's `Solver::analyze`.
     ///
     /// Returns the learnt clause and the backjump level. `learnt[0]` is the
     /// asserting literal (the negation of the first UIP), the only literal at the
@@ -857,7 +992,17 @@ impl Solver {
     /// As MiniSat: every learnt clause met (the conflict clause and the reasons) is
     /// bumped with `cla_bump_activity` before its literals are scanned, and every
     /// variable newly marked `seen` (above level 0) is bumped with
-    /// `var_bump_activity` before being classified.
+    /// `var_bump_activity` before being classified. Minimisation does not bump.
+    ///
+    /// Minimisation (`ccmin_mode`), on `learnt[1..]`:
+    /// - 2 (deep): a literal is dropped if [`Solver::lit_redundant`] shows it is
+    ///   implied by the other literals of the clause;
+    /// - 1 (basic): a literal is dropped if every literal of its reason clause
+    ///   (other than itself) is `seen` or at level 0;
+    /// - 0: no minimisation.
+    ///
+    /// Updates `max_literals` (length before minimisation) and `tot_literals`
+    /// (after).
     ///
     /// Relies on the invariant documented on `reason`: the implied literal of a
     /// reason clause is at position 0, so it is skipped (`j` starts at 1) once `p`
@@ -910,10 +1055,61 @@ impl Solver {
         }
         out_learnt[0] = !p.expect("analyze visits at least one literal");
 
+        // Simplify the conflict clause.
+        self.analyze_toclear.clear();
+        self.analyze_toclear.extend_from_slice(&out_learnt);
+        let n = out_learnt.len();
+        let mut j;
+        match self.opts.ccmin_mode {
+            2 => {
+                // Maintain an abstraction of the levels involved in the conflict.
+                let mut abstract_levels = 0u32;
+                for &l in &out_learnt[1..] {
+                    abstract_levels |= abstract_level(self.level[l.var().index()]);
+                }
+                j = 1;
+                for i in 1..n {
+                    let l = out_learnt[i];
+                    if self.reason[l.var().index()].is_none() || !self.lit_redundant(l, abstract_levels) {
+                        out_learnt[j] = l;
+                        j += 1;
+                    }
+                }
+            }
+            1 => {
+                j = 1;
+                for i in 1..n {
+                    let l = out_learnt[i];
+                    match self.reason[l.var().index()] {
+                        None => {
+                            out_learnt[j] = l;
+                            j += 1;
+                        }
+                        Some(r) => {
+                            let c = self.ca.lits(r);
+                            for &q in &c[1..] {
+                                let v = q.var().index();
+                                if !self.seen[v] && self.level[v] > 0 {
+                                    out_learnt[j] = l;
+                                    j += 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => j = n,
+        }
+        self.stats.max_literals += n as u64;
+        out_learnt.truncate(j);
+        self.stats.tot_literals += out_learnt.len() as u64;
+
         // Find the correct backtrack level.
         let bt_level = if out_learnt.len() == 1 {
             0
         } else {
+            // Find the first literal assigned at the next-highest level.
             let mut max_i = 1;
             for i in 2..out_learnt.len() {
                 if self.level[out_learnt[i].var().index()] > self.level[out_learnt[max_i].var().index()] {
@@ -925,8 +1121,8 @@ impl Solver {
             self.level[out_learnt[1].var().index()] as usize
         };
 
-        // `analyze_toclear`: without minimisation it is `out_learnt` itself.
-        for l in &out_learnt {
+        // ('seen' is now cleared.)
+        for l in &self.analyze_toclear {
             self.seen[l.var().index()] = false;
         }
         debug_assert!(self.seen.iter().all(|&b| !b));
@@ -944,6 +1140,43 @@ impl Solver {
         debug_assert!(bt_level < current);
 
         (out_learnt, bt_level)
+    }
+
+    /// MiniSat's `litRedundant`: checks whether `p` (a literal of the learnt
+    /// clause, with a reason) is implied by the other `seen` literals, by a
+    /// depth-first walk over reason clauses. `abstract_levels` (the union of
+    /// [`abstract_level`] over the clause) lets the walk give up early on a
+    /// literal whose level cannot occur in the clause.
+    ///
+    /// On success every literal visited stays `seen` and is appended to
+    /// `analyze_toclear` (so later calls can use them as known-redundant); on
+    /// failure the marks made by this call are undone.
+    fn lit_redundant(&mut self, p: Lit, abstract_levels: u32) -> bool {
+        self.analyze_stack.clear();
+        self.analyze_stack.push(p);
+        let top = self.analyze_toclear.len();
+        while let Some(&last) = self.analyze_stack.last() {
+            let r = self.reason[last.var().index()].expect("lit_redundant: literal without a reason");
+            self.analyze_stack.pop();
+            let c = self.ca.lits(r);
+            for &q in &c[1..] {
+                let v = q.var().index();
+                if !self.seen[v] && self.level[v] > 0 {
+                    if self.reason[v].is_some() && (abstract_level(self.level[v]) & abstract_levels) != 0 {
+                        self.seen[v] = true;
+                        self.analyze_stack.push(q);
+                        self.analyze_toclear.push(q);
+                    } else {
+                        for l in &self.analyze_toclear[top..] {
+                            self.seen[l.var().index()] = false;
+                        }
+                        self.analyze_toclear.truncate(top);
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// MiniSat's `reduceDB`: sorts the learnt clauses with `reduceDB_lt` (binary
@@ -1106,10 +1339,17 @@ impl Solver {
                 // CONFLICT
                 self.stats.conflicts += 1;
                 conflict_c = conflict_c.saturating_add(1);
+                if self.trace {
+                    eprintln!("c {} {}", self.stats.conflicts, self.decision_level());
+                }
                 if self.decision_level() == 0 {
                     return Some(SolveResult::Unsat);
                 }
                 let (learnt, bt_level) = self.analyze(confl);
+                if self.trace {
+                    let lits: Vec<String> = learnt.iter().map(|l| l.to_dimacs().to_string()).collect();
+                    eprintln!("l {bt_level} {}", lits.join(" "));
+                }
                 self.cancel_until(bt_level);
                 self.stats.learnts += 1;
                 self.stats.learnt_literals += learnt.len() as u64;
@@ -1151,6 +1391,9 @@ impl Solver {
                     self.reduce_db();
                 }
 
+                // New variable decision. As MiniSat, `decisions` is incremented before
+                // `pickBranchLit`, so the call that finds a model is counted too.
+                self.stats.decisions += 1;
                 match self.pick_branch_lit() {
                     None => {
                         // Model found.
@@ -1158,8 +1401,10 @@ impl Solver {
                         return Some(SolveResult::Sat);
                     }
                     Some(next) => {
-                        self.stats.decisions += 1;
                         self.new_decision_level();
+                        if self.trace {
+                            eprintln!("d {} {} {}", self.stats.decisions, self.decision_level(), next.to_dimacs());
+                        }
                         self.unchecked_enqueue(next, None);
                     }
                 }
@@ -1399,6 +1644,12 @@ mod tests {
         assert_eq!(o.learntsize_adjust_inc, 1.5);
         assert_eq!(o.garbage_frac, 0.20);
         assert!(o.remove_satisfied);
+        assert_eq!(o.random_var_freq, 0.0);
+        assert_eq!(o.random_seed, 91648253.0);
+        assert_eq!(o.ccmin_mode, 2);
+        assert_eq!(o.phase_saving, 2);
+        assert!(!o.rnd_pol);
+        assert!(!o.rnd_init_act);
         assert_eq!(Solver::new().options(), &o);
     }
 
@@ -1544,5 +1795,184 @@ mod tests {
         // The solver still works on the compacted arena.
         s.cancel_until(0);
         assert_eq!(s.solve(), SolveResult::Sat);
+    }
+
+    /// MiniSat's generator from its default seed. Expected values computed
+    /// independently (Python floats, same integer-exact steps).
+    #[test]
+    fn drand_and_irand_follow_minisat() {
+        let mut seed = 91648253.0;
+        let expected = [
+            (825355524.0, 0.38433611597136413),
+            (1710755348.0, 0.7966325379892404),
+            (1534951076.0, 0.7147672943373989),
+            (1560363636.0, 0.7266009397462946),
+            (171059187.0, 0.07965564126132785),
+        ];
+        for (state, value) in expected {
+            assert_eq!(drand(&mut seed), value);
+            assert_eq!(seed, state);
+        }
+        let mut seed = 91648253.0;
+        let picks: Vec<i32> = (0..5).map(|_| irand(&mut seed, 10)).collect();
+        assert_eq!(picks, vec![3, 7, 7, 7, 0]);
+        // Range over a long run.
+        let mut seed = 12345.0;
+        for _ in 0..100_000 {
+            let x = drand(&mut seed);
+            assert!((0.0..1.0).contains(&x));
+            assert_eq!(seed.fract(), 0.0, "the state stays integer-valued");
+            assert!((0..7).contains(&irand(&mut seed, 7)));
+        }
+    }
+
+    #[test]
+    fn abstract_level_is_one_bit_mod_32() {
+        assert_eq!(abstract_level(0), 1);
+        assert_eq!(abstract_level(5), 1 << 5);
+        assert_eq!(abstract_level(31), 1 << 31);
+        assert_eq!(abstract_level(32), 1);
+        assert_eq!(abstract_level(37), 1 << 5);
+    }
+
+    /// A hand-built implication graph for `lit_redundant`.
+    ///
+    /// Level 1: decide ¬x1; (x1 ∨ x2) implies x2. Level 2: decide ¬x3;
+    /// (¬x2 ∨ x3 ∨ x4) implies x4, stored as [x4, x3, ¬x2] after propagation.
+    #[test]
+    fn lit_redundant_hand_built() {
+        let mut s = solver_with_vars(5);
+        assert!(s.add_clause(&[l(1), l(2)]));
+        assert!(s.add_clause(&[l(-2), l(3), l(4)]));
+        s.new_decision_level();
+        s.unchecked_enqueue(l(-1), None);
+        assert_eq!(s.propagate(), None);
+        s.new_decision_level();
+        s.unchecked_enqueue(l(-3), None);
+        assert_eq!(s.propagate(), None);
+        let c2 = s.reason[3].expect("x4 is implied");
+        assert_eq!(s.ca.lits(c2), &[l(4), l(3), l(-2)]);
+
+        let mark = |s: &mut Solver, lits: &[Lit]| {
+            s.seen.iter_mut().for_each(|b| *b = false);
+            s.analyze_toclear.clear();
+            for &q in lits {
+                s.seen[q.var().index()] = true;
+                s.analyze_toclear.push(q);
+            }
+        };
+
+        // Clause {x1, ¬x2}: ¬x2 is implied by x1 alone (reason (x2 ∨ x1)).
+        mark(&mut s, &[l(1), l(-2)]);
+        assert!(s.lit_redundant(l(-2), abstract_level(1)));
+        assert_eq!(s.analyze_toclear, vec![l(1), l(-2)], "nothing new visited");
+
+        // Clause {x1, x3, ¬x4}: ¬x4 is redundant through x3 (seen) and ¬x2, whose
+        // reason only needs x1. The walk marks x2 and keeps it for clearing.
+        mark(&mut s, &[l(1), l(3), l(-4)]);
+        let abs = abstract_level(1) | abstract_level(2);
+        assert!(s.lit_redundant(l(-4), abs));
+        assert_eq!(s.analyze_toclear, vec![l(1), l(3), l(-4), l(-2)]);
+        assert!(s.seen[1], "x2 stays marked on success");
+
+        // Clause {x1, ¬x4} without x3: x3 is a decision, so ¬x4 is not redundant;
+        // every mark made by the failed walk is undone.
+        mark(&mut s, &[l(1), l(-4)]);
+        assert!(!s.lit_redundant(l(-4), abs));
+        assert_eq!(s.analyze_toclear, vec![l(1), l(-4)]);
+        assert_eq!(s.seen.iter().filter(|&&b| b).count(), 2);
+
+        // The abstraction cuts the walk short: with only level 2 in the clause,
+        // x2 (level 1) cannot be removed, so the walk fails at it.
+        mark(&mut s, &[l(3), l(-4)]);
+        assert!(!s.lit_redundant(l(-4), abstract_level(2)));
+        assert_eq!(s.analyze_toclear, vec![l(3), l(-4)]);
+    }
+
+    /// `ccmin_mode` changes only the learnt clause, never its soundness: on the
+    /// first-UIP example, modes 0, 1 and 2 learn subsets of the mode-0 clause and
+    /// count `max_literals` / `tot_literals` as MiniSat.
+    #[test]
+    fn analyze_minimises_with_each_ccmin_mode() {
+        // Level 1: ¬x1 implies x2 via (x1 ∨ x2). Level 2: ¬x3; (x3 ∨ ¬x2 ∨ x4)
+        // gives x4, (x3 ∨ x5) gives x5, and (¬x4 ∨ ¬x5 ∨ x1 ∨ ¬x2) conflicts.
+        // The decision ¬x3 is the first UIP, so the 1UIP clause is {x3, x1, ¬x2};
+        // ¬x2 is implied by x1, so minimisation (both modes) removes it.
+        for mode in 0..=2 {
+            let mut s = Solver::with_options(SolverOptions {
+                ccmin_mode: mode,
+                ..SolverOptions::default()
+            });
+            for _ in 0..5 {
+                s.new_var();
+            }
+            assert!(s.add_clause(&[l(1), l(2)]));
+            assert!(s.add_clause(&[l(3), l(-2), l(4)]));
+            assert!(s.add_clause(&[l(3), l(5)]));
+            assert!(s.add_clause(&[l(-4), l(-5), l(1), l(-2)]));
+            s.new_decision_level();
+            s.unchecked_enqueue(l(-1), None);
+            assert_eq!(s.propagate(), None);
+            s.new_decision_level();
+            s.unchecked_enqueue(l(-3), None);
+            let confl = s.propagate().expect("conflict");
+            let (learnt, bt) = s.analyze(confl);
+            assert_eq!(learnt[0], l(3), "mode {mode}");
+            assert_eq!(bt, 1);
+            let mut rest: Vec<i32> = learnt[1..].iter().map(|l| l.to_dimacs()).collect();
+            rest.sort();
+            if mode == 0 {
+                assert_eq!(rest, vec![-2, 1], "mode 0 keeps the 1UIP clause");
+            } else {
+                assert_eq!(rest, vec![1], "mode {mode} drops ¬x2");
+            }
+            assert_eq!(s.stats().max_literals, 3);
+            assert_eq!(s.stats().tot_literals, learnt.len() as u64);
+            assert!(s.seen.iter().all(|&b| !b));
+        }
+    }
+
+    #[test]
+    fn phase_saving_modes_in_cancel_until() {
+        for mode in 0..=2 {
+            let mut s = Solver::with_options(SolverOptions {
+                phase_saving: mode,
+                ..SolverOptions::default()
+            });
+            for _ in 0..4 {
+                s.new_var();
+            }
+            assert!(s.add_clause(&[l(-3), l(4)]));
+            // Level 1: x1 (positive). Level 2: x3 (positive), which implies x4.
+            s.new_decision_level();
+            s.unchecked_enqueue(l(1), None);
+            assert_eq!(s.propagate(), None);
+            s.new_decision_level();
+            s.unchecked_enqueue(l(3), None);
+            assert_eq!(s.propagate(), None);
+            s.cancel_until(0);
+            let saved: Vec<bool> = s.polarity.clone();
+            match mode {
+                // Nothing saved: all stay `true` (negative).
+                0 => assert_eq!(saved, vec![true; 4]),
+                // Limited: only after the decision of the last level (x4).
+                1 => assert_eq!(saved, vec![true, true, true, false]),
+                // Full: every unassigned variable.
+                _ => assert_eq!(saved, vec![false, true, false, false]),
+            }
+        }
+    }
+
+    #[test]
+    fn rnd_init_act_draws_from_the_seed() {
+        let mut s = Solver::with_options(SolverOptions {
+            rnd_init_act: true,
+            ..SolverOptions::default()
+        });
+        s.new_var();
+        s.new_var();
+        assert_eq!(s.activity[0], 0.38433611597136413 * 0.00001);
+        assert_eq!(s.activity[1], 0.7966325379892404 * 0.00001);
+        assert_eq!(s.pick_branch_lit().map(|l| l.var()), Some(Var(1)), "the higher random activity first");
     }
 }

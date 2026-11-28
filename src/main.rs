@@ -1,5 +1,10 @@
-//! `rs-minisat [FILE]` — solve a DIMACS CNF and print the result in
+//! `rs-minisat [OPTIONS] [FILE]` — solve a DIMACS CNF and print the result in
 //! SAT-competition format. Reads stdin when FILE is absent.
+//!
+//! The search options use MiniSat 2.2's `core` syntax (`-name=value`, and
+//! `-name` / `-no-name` for booleans), with the same names, defaults and ranges:
+//! `-var-decay`, `-cla-decay`, `-rnd-freq`, `-rnd-seed`, `-ccmin-mode`,
+//! `-phase-saving`, `-rnd-init`, `-luby`, `-rfirst`, `-rinc`, `-gc-frac`.
 //!
 //! Exit codes: 10 = SAT, 20 = UNSAT, 1 = error.
 
@@ -9,19 +14,107 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use minisat_rs::dimacs::{self, Cnf};
-use minisat_rs::{LBool, SolveResult, Solver, check_model};
+use minisat_rs::{LBool, SolveResult, Solver, SolverOptions, check_model};
 
 const LINE_WIDTH: usize = 80;
+
+const USAGE: &str = "usage: rs-minisat [OPTIONS] [FILE]
+
+Reads a DIMACS CNF from FILE, or stdin if absent.
+Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 1 = error.
+
+Options (MiniSat 2.2 core syntax and defaults):
+  -rnd-init, -no-rnd-init      randomise the initial activity (default: off)
+  -luby, -no-luby              Luby restart sequence (default: on)
+  -rnd-freq=<double> [0, 1]    random decision frequency (default: 0)
+  -rnd-seed=<double> (0, inf)  random seed (default: 91648253)
+  -var-decay=<double> (0, 1)   variable activity decay (default: 0.95)
+  -cla-decay=<double> (0, 1)   clause activity decay (default: 0.999)
+  -rinc=<double> (1, inf)      restart interval increase factor (default: 2)
+  -gc-frac=<double> (0, inf)   wasted fraction that triggers GC (default: 0.2)
+  -rfirst=<int32> [1, imax]    base restart interval (default: 100)
+  -ccmin-mode=<int32> [0, 2]   conflict clause minimisation (default: 2)
+  -phase-saving=<int32> [0, 2] phase saving level (default: 2)";
+
+/// Parses MiniSat-style options; returns the options and the remaining arguments.
+fn parse_options(args: &[String]) -> Result<(SolverOptions, Vec<String>), String> {
+    let mut o = SolverOptions::default();
+    let mut rest = Vec::new();
+    for a in args {
+        let Some(body) = a.strip_prefix('-').filter(|b| !b.is_empty()) else {
+            rest.push(a.clone());
+            continue;
+        };
+        let (name, value) = match body.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (body, None),
+        };
+        let double = |lo: f64, lo_incl: bool, hi: f64, hi_incl: bool| -> Result<f64, String> {
+            let v: f64 = value
+                .ok_or_else(|| format!("option -{name} needs a value"))?
+                .parse()
+                .map_err(|_| format!("invalid value in {a}"))?;
+            let ok_lo = if lo_incl { v >= lo } else { v > lo };
+            let ok_hi = if hi_incl { v <= hi } else { v < hi };
+            if ok_lo && ok_hi {
+                Ok(v)
+            } else {
+                Err(format!("value out of range in {a}"))
+            }
+        };
+        let int = |lo: i32, hi: i32| -> Result<i32, String> {
+            let v: i32 = value
+                .ok_or_else(|| format!("option -{name} needs a value"))?
+                .parse()
+                .map_err(|_| format!("invalid value in {a}"))?;
+            if (lo..=hi).contains(&v) {
+                Ok(v)
+            } else {
+                Err(format!("value out of range in {a}"))
+            }
+        };
+        let flag = |on: bool| {
+            if value.is_some() {
+                Err(format!("option {a} takes no value"))
+            } else {
+                Ok(on)
+            }
+        };
+        match name {
+            "var-decay" => o.var_decay = double(0.0, false, 1.0, false)?,
+            "cla-decay" => o.clause_decay = double(0.0, false, 1.0, false)?,
+            "rnd-freq" => o.random_var_freq = double(0.0, true, 1.0, true)?,
+            "rnd-seed" => o.random_seed = double(0.0, false, f64::INFINITY, false)?,
+            "rinc" => o.restart_inc = double(1.0, false, f64::INFINITY, false)?,
+            "gc-frac" => o.garbage_frac = double(0.0, false, f64::INFINITY, false)?,
+            "rfirst" => o.restart_first = int(1, i32::MAX)?,
+            "ccmin-mode" => o.ccmin_mode = int(0, 2)?,
+            "phase-saving" => o.phase_saving = int(0, 2)?,
+            "rnd-init" => o.rnd_init_act = flag(true)?,
+            "no-rnd-init" => o.rnd_init_act = flag(false)?,
+            "luby" => o.luby_restart = flag(true)?,
+            "no-luby" => o.luby_restart = flag(false)?,
+            _ => return Err(format!("unknown option {a}")),
+        }
+    }
+    Ok((o, rest))
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("usage: rs-minisat [FILE]\n\nReads a DIMACS CNF from FILE, or stdin if absent.");
-        println!("Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 1 = error.");
+        println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
+    let (opts, args) = match parse_options(&args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}\n{USAGE}");
+            return ExitCode::from(1);
+        }
+    };
     if args.len() > 1 {
-        eprintln!("usage: rs-minisat [FILE]");
+        eprintln!("{USAGE}");
         return ExitCode::from(1);
     }
 
@@ -47,7 +140,7 @@ fn main() -> ExitCode {
 
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    let code = match run(&cnf, &warnings, parse_time.as_secs_f64(), &mut out) {
+    let code = match run(&cnf, &warnings, parse_time.as_secs_f64(), opts, &mut out) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e}");
@@ -61,7 +154,7 @@ fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
-fn run(cnf: &Cnf, warnings: &[dimacs::ParseWarning], parse_secs: f64, out: &mut impl Write) -> io::Result<u8> {
+fn run(cnf: &Cnf, warnings: &[dimacs::ParseWarning], parse_secs: f64, opts: SolverOptions, out: &mut impl Write) -> io::Result<u8> {
     for w in warnings {
         writeln!(out, "c warning: {w}")?;
     }
@@ -69,25 +162,35 @@ fn run(cnf: &Cnf, warnings: &[dimacs::ParseWarning], parse_secs: f64, out: &mut 
     writeln!(out, "c clauses:      {}", cnf.clauses.len())?;
     writeln!(out, "c parse time:   {parse_secs:.6} s")?;
 
-    let mut solver = Solver::new();
-    let vars: Vec<_> = (0..cnf.num_vars).map(|_| solver.new_var()).collect();
-    debug_assert!(vars.iter().enumerate().all(|(i, v)| v.index() == i));
+    // As MiniSat's `core/Main.cc` with `Dimacs.h`: `readClause` creates variables
+    // on demand, up to the largest index seen so far, before each clause is added
+    // (the header's variable count is not used), and every clause is passed to
+    // `addClause_` even after the solver became UNSAT.
+    let mut solver = Solver::with_options(opts);
     for clause in &cnf.clauses {
-        if !solver.add_clause(clause) {
-            break;
+        for l in clause {
+            while l.var().index() >= solver.num_vars() {
+                solver.new_var();
+            }
         }
+        solver.add_clause(clause);
     }
 
+    // Main.cc then calls `simplify()` and reports UNSAT ("Solved by unit
+    // propagation") if it fails, before calling `solveLimited`.
     let solve_start = Instant::now();
-    let result = solver.solve();
+    let result = if solver.simplify() { solver.solve() } else { SolveResult::Unsat };
     let solve_secs = solve_start.elapsed().as_secs_f64();
 
     let stats = solver.stats();
+    writeln!(out, "c solver vars:  {}", solver.num_vars())?;
     writeln!(out, "c decisions:    {}", stats.decisions)?;
+    writeln!(out, "c rnd decisions: {}", stats.rnd_decisions)?;
     writeln!(out, "c propagations: {}", stats.propagations)?;
     writeln!(out, "c conflicts:    {}", stats.conflicts)?;
     writeln!(out, "c learnts:      {}", stats.learnts)?;
     writeln!(out, "c learnt lits:  {}", stats.learnt_literals)?;
+    writeln!(out, "c max lits:     {}", stats.max_literals)?;
     writeln!(out, "c restarts:     {}", stats.restarts)?;
     writeln!(out, "c reduce dbs:   {}", stats.reduce_dbs)?;
     writeln!(out, "c removed lrnt: {}", stats.removed_learnts)?;
@@ -96,7 +199,10 @@ fn run(cnf: &Cnf, warnings: &[dimacs::ParseWarning], parse_secs: f64, out: &mut 
 
     match result {
         SolveResult::Sat => {
-            let model: Vec<bool> = solver.model().iter().map(|&v| v == LBool::True).collect();
+            // Variables declared in the header but never used are unknown to the
+            // solver (as in MiniSat); they are reported false.
+            let mut model: Vec<bool> = solver.model().iter().map(|&v| v == LBool::True).collect();
+            model.resize(cnf.num_vars.max(model.len()), false);
             if let Err(i) = check_model(cnf, &model) {
                 panic!("internal error: model falsifies clause #{i} (0-based)");
             }

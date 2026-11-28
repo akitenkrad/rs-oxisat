@@ -12,6 +12,9 @@
 //! learnt), and runs twice: with the default options, and with options that make
 //! restarts, reduction and garbage collection happen constantly, so that the
 //! stored clauses checked have been through relocation.
+//!
+//! Since phase 5 it also runs with each learnt-clause minimisation mode
+//! (`ccmin_mode` 0, 1, 2) and with random decisions (`random_var_freq = 0.1`).
 
 mod common;
 
@@ -88,4 +91,47 @@ fn every_learnt_clause_is_implied_by_the_input() {
 #[test]
 fn every_learnt_clause_is_implied_by_the_input_with_aggressive_reduction() {
     check_learnt_clauses(aggressive_options(), "aggressive options");
+}
+
+#[test]
+fn every_learnt_clause_is_implied_by_the_input_ccmin_0() {
+    check_learnt_clauses(
+        SolverOptions {
+            ccmin_mode: 0,
+            ..SolverOptions::default()
+        },
+        "ccmin_mode 0",
+    );
+}
+
+#[test]
+fn every_learnt_clause_is_implied_by_the_input_ccmin_1() {
+    check_learnt_clauses(
+        SolverOptions {
+            ccmin_mode: 1,
+            ..SolverOptions::default()
+        },
+        "ccmin_mode 1",
+    );
+}
+
+#[test]
+fn every_learnt_clause_is_implied_by_the_input_ccmin_2() {
+    check_learnt_clauses(
+        SolverOptions {
+            ccmin_mode: 2,
+            ..SolverOptions::default()
+        },
+        "ccmin_mode 2",
+    );
+}
+
+#[test]
+fn every_learnt_clause_is_implied_by_the_input_with_random_decisions() {
+    let opts = SolverOptions {
+        random_var_freq: 0.1,
+        ..SolverOptions::default()
+    };
+    check_learnt_clauses(opts, "random_var_freq 0.1");
+    check_learnt_clauses(SolverOptions { ccmin_mode: 1, ..opts }, "random_var_freq 0.1, ccmin_mode 1");
 }

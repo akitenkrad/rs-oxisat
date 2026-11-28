@@ -73,3 +73,68 @@ fn v_lines_are_wrapped() {
     let expected: Vec<i32> = (1..=n).map(|i| if i % 2 == 0 { i } else { -i }).collect();
     assert_eq!(&lits[..lits.len() - 1], expected.as_slice());
 }
+
+#[test]
+fn variables_are_created_as_minisat_main_does() {
+    // The header declares 5 variables but only 1..=3 are used: as MiniSat's
+    // `readClause`, the solver knows 3 variables; the model still lists 5 (the
+    // unused ones false). x2 is free: one decision on it, plus MiniSat's final
+    // `pickBranchLit` call that finds the model.
+    let (code, out) = run_stdin("p cnf 5 2\n1 -3 0\n3 0\n");
+    assert_eq!(code, 10, "{out}");
+    assert!(out.lines().any(|l| l == "c solver vars:  3"), "{out}");
+    let v: Vec<&str> = out.lines().filter(|l| l.starts_with("v ")).collect();
+    assert_eq!(v, vec!["v 1 -2 3 -4 -5 0"]);
+    assert!(out.lines().any(|l| l == "c decisions:    2"), "{out}");
+
+    // A variable beyond the header is created too.
+    let (code, out) = run_stdin("p cnf 1 1\n1 4 0\n");
+    assert_eq!(code, 10, "{out}");
+    assert!(out.lines().any(|l| l == "c solver vars:  4"), "{out}");
+}
+
+fn run_args(args: &[&str], input: &str) -> (i32, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rs-minisat"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rs-minisat");
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    (out.status.code().unwrap_or(-1), String::from_utf8(out.stdout).unwrap())
+}
+
+#[test]
+fn minisat_style_options() {
+    let input = "p cnf 3 2\n1 2 3 0\n-1 -2 0\n";
+    for args in [
+        &["-ccmin-mode=0", "-phase-saving=1"][..],
+        &["-rnd-freq=0.5", "-rnd-seed=42", "-rnd-init", "-no-luby"][..],
+        &[
+            "-var-decay=0.9",
+            "-cla-decay=0.99",
+            "-rfirst=10",
+            "-rinc=1.5",
+            "-gc-frac=0.5",
+            "-luby",
+            "-no-rnd-init",
+        ][..],
+    ] {
+        let (code, out) = run_args(args, input);
+        assert_eq!(code, 10, "{args:?}: {out}");
+    }
+    for bad in [
+        "-ccmin-mode=3",
+        "-rnd-freq=2",
+        "-var-decay=1",
+        "-rfirst=0",
+        "-bogus",
+        "-luby=1",
+        "-rnd-seed",
+    ] {
+        let (code, _) = run_args(&[bad], input);
+        assert_eq!(code, 1, "{bad} must be rejected");
+    }
+}

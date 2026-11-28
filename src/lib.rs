@@ -10,6 +10,11 @@
 //! Phase 4 adds VSIDS branching over a binary heap ([`heap`]), Luby restarts,
 //! learnt-clause database reduction, top-level simplification and arena garbage
 //! collection, ported from MiniSat 2.2's `core/Solver.cc` ([`SolverOptions`]).
+//! Phase 5 completes the MiniSat 2.2 core: learnt-clause minimisation
+//! (`ccmin_mode`), phase saving and random decisions, with decision counting and
+//! a command-line path that follow `core/Main.cc`. On the SATLIB sets checked, the
+//! conflict, decision and propagation counts equal those of the C++ MiniSat 2.2.0
+//! core solver on every instance (see `docs/benchmarks.md`).
 
 pub mod check;
 pub mod clause;

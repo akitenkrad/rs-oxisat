@@ -14,6 +14,9 @@
 //!
 //! The test also asserts that the paths actually ran on a large share of the
 //! instances, so a regression that silently disables one of them is caught.
+//!
+//! Since phase 5 the random 3-SAT stress also runs with random decisions
+//! (`random_var_freq = 0.05`) and with each phase-saving mode (0, 1, 2).
 
 mod common;
 
@@ -21,7 +24,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use common::{SplitMix64, aggressive_options, bool_model, load_with, random_3sat, splr_is_sat};
-use minisat_rs::{Cnf, SolveResult, Stats, check_model, dimacs, reference};
+use minisat_rs::{Cnf, SolveResult, SolverOptions, Stats, check_model, dimacs, reference};
 
 /// Same instances as `differential_1000_random_3sat`.
 const BASE_SEED: u64 = 0x5EED_2026_1127_0000;
@@ -94,7 +97,11 @@ impl Coverage {
 /// builds (`elim.add_cid_occur ... found a strange negative clause`); in release
 /// builds it does not.
 fn check(cnf: &Cnf, ctx: &str, with_reference: bool, tolerate_splr_panic: bool, splr_panics: &mut usize) -> (bool, Stats) {
-    let mut solver = load_with(cnf, aggressive_options());
+    check_with(cnf, aggressive_options(), ctx, with_reference, tolerate_splr_panic, splr_panics)
+}
+
+fn check_with(cnf: &Cnf, opts: SolverOptions, ctx: &str, with_reference: bool, tolerate_splr_panic: bool, splr_panics: &mut usize) -> (bool, Stats) {
+    let mut solver = load_with(cnf, opts);
     let sat = solver.solve() == SolveResult::Sat;
     if sat {
         assert_eq!(check_model(cnf, &bool_model(&solver)), Ok(()), "{ctx}: our model");
@@ -115,21 +122,53 @@ fn check(cnf: &Cnf, ctx: &str, with_reference: bool, tolerate_splr_panic: bool, 
     (sat, *solver.stats())
 }
 
-#[test]
-fn stress_1000_random_3sat_with_aggressive_options() {
+/// The 1,000 random instances, solved with `opts`; returns the coverage and the
+/// total number of random decisions.
+fn stress_random(opts: SolverOptions, label: &str) -> (Coverage, u64) {
     let mut cov = Coverage::default();
+    let mut rnd_decisions = 0u64;
     for index in 0..1000u64 {
         let seed = BASE_SEED + index;
         let num_vars = 20 + SplitMix64::new(seed ^ 0xA5A5_A5A5).below(31) as usize; // 20..=50
         let num_clauses = (4.26 * num_vars as f64).round() as usize;
         let cnf = random_3sat(num_vars, num_clauses, seed);
-        let ctx = format!("instance {index} (seed {seed:#x}, {num_vars} vars)");
-        let (sat, stats) = check(&cnf, &ctx, true, false, &mut 0);
+        let ctx = format!("{label}: instance {index} (seed {seed:#x}, {num_vars} vars)");
+        let (sat, stats) = check_with(&cnf, opts, &ctx, true, false, &mut 0);
+        rnd_decisions += stats.rnd_decisions;
         cov.add(&stats, sat);
     }
-    cov.report("random 3-SAT 20-50 vars");
+    cov.report(label);
     assert!(cov.sat > 0 && cov.sat < cov.instances, "degenerate SAT/UNSAT split");
-    cov.assert_fraction("random 3-SAT", 0.5);
+    cov.assert_fraction(label, 0.5);
+    (cov, rnd_decisions)
+}
+
+#[test]
+fn stress_1000_random_3sat_with_aggressive_options() {
+    let (_, rnd) = stress_random(aggressive_options(), "random 3-SAT 20-50 vars");
+    assert_eq!(rnd, 0, "random_var_freq = 0 never decides at random");
+}
+
+#[test]
+fn stress_1000_random_3sat_with_random_decisions() {
+    let opts = SolverOptions {
+        random_var_freq: 0.05,
+        ..aggressive_options()
+    };
+    let (_, rnd) = stress_random(opts, "random 3-SAT, random_var_freq 0.05");
+    println!("random 3-SAT, random_var_freq 0.05: {rnd} random decisions");
+    assert!(rnd > 0, "random decisions must happen");
+}
+
+#[test]
+fn stress_1000_random_3sat_with_each_phase_saving_mode() {
+    for mode in 0..=2 {
+        let opts = SolverOptions {
+            phase_saving: mode,
+            ..aggressive_options()
+        };
+        stress_random(opts, &format!("random 3-SAT, phase_saving {mode}"));
+    }
 }
 
 fn cnf_files(dir: &Path) -> Vec<PathBuf> {
