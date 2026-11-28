@@ -19,6 +19,12 @@
 //! solver reports learnt clauses, clause deletions, clauses shortened at level 0
 //! and the final empty clause to a [`ProofSink`] that the search never reads.
 //!
+//! Phase 7 tunes the hot paths without changing the search (docs/benchmarks.md,
+//! "Phase 7"): branch-free literal tests ([`LBool::is_true_for`]), `propagate` on
+//! disjoint field borrows, 4-byte reasons ([`CRef::UNDEF`]) and heap indices, a
+//! reused learnt-clause buffer, and three bounds-check-free accesses in
+//! `propagate` (`ClauseAllocator::lits_mut_unchecked`, `put_watcher`, `var_value`).
+//!
 //! Setting the environment variable `RS_MINISAT_TRACE=1` when a solver is created
 //! makes it print every decision, conflict and learnt clause to stderr (see
 //! [`Solver::with_options`]).
@@ -304,9 +310,11 @@ pub struct Solver {
     assigns: Vec<LBool>,
     /// Decision level at which each assigned variable was assigned.
     level: Vec<u32>,
-    /// The clause that implied each variable (`None` for decisions and level-0 units).
+    /// The clause that implied each variable ([`CRef::UNDEF`] for decisions and
+    /// level-0 units; MiniSat's `CRef_Undef`, which keeps the entry at 4 bytes where
+    /// an `Option<CRef>` takes 8).
     ///
-    /// Invariant used by [`Solver::analyze`]: if `reason[v] == Some(cr)` then
+    /// Invariant used by [`Solver::analyze`]: if `reason[v] == cr` (not `UNDEF`) then
     /// `ca.lits(cr)[0]` is the literal of `v` that was implied. `propagate` enqueues
     /// `c[0]` only, and `search` enqueues `learnt[0]` with the learnt clause as reason.
     /// While `v` stays assigned nothing moves that literal: `propagate` only swaps
@@ -314,7 +322,7 @@ pub struct Solver {
     /// the (true) implied literal. A reason clause is never removed: `reduce_db`
     /// keeps locked clauses, and `remove_clause` clears the reason of a locked
     /// clause removed by `simplify` (at level 0, where reasons are not used).
-    reason: Vec<Option<CRef>>,
+    reason: Vec<CRef>,
     /// Assigned literals in assignment order.
     trail: Vec<Lit>,
     /// `trail_lim[d]` is the trail length when decision level `d + 1` began.
@@ -359,6 +367,9 @@ pub struct Solver {
     analyze_stack: Vec<Lit>,
     /// MiniSat's `analyze_toclear`: the variables whose `seen` mark `analyze` must clear.
     analyze_toclear: Vec<Lit>,
+    /// The buffer `analyze` builds the learnt clause in; `search` hands it back after
+    /// each conflict, so that no conflict allocates (MiniSat's `learnt_clause`).
+    learnt_buf: Vec<Lit>,
 
     /// Print decisions, conflicts and learnt clauses to stderr (`RS_MINISAT_TRACE=1`).
     trace: bool,
@@ -379,6 +390,28 @@ impl Default for Solver {
 fn lit_value(assigns: &[LBool], l: Lit) -> LBool {
     let v = assigns[l.var().index()];
     if l.sign() { !v } else { v }
+}
+
+/// The value of `l`'s variable, `assigns[l.var()]`, without a bounds check.
+///
+/// # Safety
+/// `l.var().index() < assigns.len()`.
+#[inline(always)]
+unsafe fn var_value(assigns: &[LBool], l: Lit) -> LBool {
+    debug_assert!(l.var().index() < assigns.len());
+    // SAFETY: in bounds (caller's contract).
+    unsafe { *assigns.get_unchecked(l.var().index()) }
+}
+
+/// `ws[j] = w` without a bounds check: the write cursor of `Solver::propagate`.
+///
+/// # Safety
+/// `j < ws.len()`.
+#[inline(always)]
+unsafe fn put_watcher(ws: &mut [Watcher], j: usize, w: Watcher) {
+    debug_assert!(j < ws.len());
+    // SAFETY: `j < ws.len()` (caller's contract).
+    unsafe { *ws.get_unchecked_mut(j) = w };
 }
 
 /// MiniSat's `varBumpActivity(v, var_inc)`, on the fields it touches, so that it
@@ -453,6 +486,7 @@ impl Solver {
             seen: Vec::new(),
             analyze_stack: Vec::new(),
             analyze_toclear: Vec::new(),
+            learnt_buf: Vec::new(),
             trace,
             proof: ProofSlot(None),
             proof_empty_written: false,
@@ -517,7 +551,7 @@ impl Solver {
         self.dirty.push(false);
         self.assigns.push(LBool::Undef);
         self.level.push(0);
-        self.reason.push(None);
+        self.reason.push(CRef::UNDEF);
         let act = if self.opts.rnd_init_act {
             drand(&mut self.random_seed) * 0.00001
         } else {
@@ -765,7 +799,7 @@ impl Solver {
         debug_assert!(self.assigns[v].is_undef());
         self.assigns[v] = LBool::from_bool(!p.sign());
         self.level[v] = self.decision_level() as u32;
-        self.reason[v] = from;
+        self.reason[v] = from.unwrap_or(CRef::UNDEF);
         self.trail.push(p);
     }
 
@@ -866,7 +900,7 @@ impl Solver {
     #[inline]
     fn locked(&self, cr: CRef) -> bool {
         let c0 = self.ca.lits(cr)[0];
-        self.value(c0) == LBool::True && self.reason[c0.var().index()] == Some(cr)
+        self.value(c0) == LBool::True && self.reason[c0.var().index()] == cr
     }
 
     /// MiniSat's `removeClause`: detach lazily, clear a reason pointing at the
@@ -888,7 +922,7 @@ impl Solver {
         // Don't leave pointers to freed memory.
         if self.locked(cr) {
             let v = self.ca.lits(cr)[0].var().index();
-            self.reason[v] = None;
+            self.reason[v] = CRef::UNDEF;
         }
         self.ca.set_deleted(cr);
         self.ca.free(cr);
@@ -951,7 +985,7 @@ impl Solver {
             let p = self.trail[c];
             let x = p.var();
             self.assigns[x.index()] = LBool::Undef;
-            self.reason[x.index()] = None;
+            self.reason[x.index()] = CRef::UNDEF;
             if phase_saving > 1 || (phase_saving == 1 && c > last_lim) {
                 self.polarity[x.index()] = p.sign();
             }
@@ -1011,78 +1045,114 @@ impl Solver {
         let mut confl = None;
         let mut num_props = 0u64;
         self.clean_all_watches();
-        while self.qhead < self.trail.len() {
-            let p = self.trail[self.qhead]; // `p` is the enqueued fact to propagate
-            self.qhead += 1;
+        // `unchecked_enqueue`'s level; propagation does not open decision levels.
+        let current_level = self.decision_level() as u32;
+        // Disjoint borrows of the fields the loop touches: the compiler then knows
+        // that pushing to a watch list cannot move `assigns`, the arena or the trail,
+        // and keeps their pointers in registers.
+        // SAFETY (every `var_value` below): each literal read here comes from a clause
+        // or a watcher, and `add_clause` only stores literals of declared variables
+        // (learnt clauses are made of literals already on the trail), so its variable
+        // indexes `assigns`, which has one entry per variable.
+        let Solver {
+            ca,
+            watches,
+            assigns,
+            level,
+            reason,
+            trail,
+            qhead,
+            ..
+        } = self;
+        // As slices: their lengths and data pointers stay in registers.
+        let (assigns, level, reason) = (assigns.as_mut_slice(), level.as_mut_slice(), reason.as_mut_slice());
+        while *qhead < trail.len() {
+            let p = trail[*qhead]; // `p` is the enqueued fact to propagate
+            *qhead += 1;
             num_props += 1;
             // Taken out so that clauses can be read while other lists are pushed to.
             // No watcher is pushed back into `watches[p]` during the loop: a new watch
             // is never false, while `¬p` is.
-            let mut ws = std::mem::take(&mut self.watches[p.index()]);
+            let mut ws = std::mem::take(&mut watches[p.index()]);
             let false_lit = !p;
             let end = ws.len();
             let mut i = 0;
             let mut j = 0;
             'next_clause: while i < end {
+                // SAFETY (this and every `put_watcher` below): `j <= i < end == ws.len()`
+                // holds throughout the loop, and `j` only advances together with `i`
+                // or after `i` has passed the watcher being written back.
+                let wi = unsafe { *ws.get_unchecked(i) };
                 // Try to avoid inspecting the clause.
-                let blocker = ws[i].blocker;
-                if lit_value(&self.assigns, blocker) == LBool::True {
-                    ws[j] = ws[i];
+                let blocker = wi.blocker;
+                if unsafe { var_value(assigns, blocker) }.is_true_for(blocker) {
+                    unsafe { put_watcher(&mut ws, j, wi) };
                     j += 1;
                     i += 1;
                     continue;
                 }
 
                 // Make sure the false literal is c[1].
-                let cr = ws[i].cref;
-                debug_assert!(!self.ca.deleted(cr), "watcher of a deleted clause in a clean list");
-                let c = self.ca.lits_mut(cr);
-                if c[0] == false_lit {
-                    c[0] = c[1];
-                    c[1] = false_lit;
+                let cr = wi.cref;
+                debug_assert!(!ca.deleted(cr), "watcher of a deleted clause in a clean list");
+                // SAFETY: `cr` comes from a watcher in a clean list, so it refers to a live
+                // clause of `ca`: `clean_all_watches` above dropped the watchers of deleted
+                // clauses, and garbage collection relocates every watcher it keeps.
+                let c = unsafe { ca.lits_mut_unchecked(cr) };
+                // `c01` is `c[0..2]`, `rest` is `c[2..]`; one length check for the clause.
+                let (c01, rest) = c.split_at_mut(2);
+                if c01[0] == false_lit {
+                    c01[0] = c01[1];
+                    c01[1] = false_lit;
                 }
-                debug_assert_eq!(c[1], false_lit);
+                debug_assert_eq!(c01[1], false_lit);
                 i += 1;
 
                 // If the 0th watch is true, the clause is already satisfied.
-                let first = c[0];
+                let first = c01[0];
                 let w = Watcher { cref: cr, blocker: first };
-                if first != blocker && lit_value(&self.assigns, first) == LBool::True {
-                    ws[j] = w;
+                if first != blocker && unsafe { var_value(assigns, first) }.is_true_for(first) {
+                    // SAFETY: `j < i <= end` (`i` was advanced past this watcher).
+                    unsafe { put_watcher(&mut ws, j, w) };
                     j += 1;
                     continue;
                 }
 
                 // Look for a new watch.
-                for k in 2..c.len() {
-                    if lit_value(&self.assigns, c[k]) != LBool::False {
-                        c[1] = c[k];
-                        c[k] = false_lit;
-                        debug_assert_ne!((!c[1]).index(), p.index());
-                        self.watches[(!c[1]).index()].push(w);
+                for q in rest.iter_mut() {
+                    if !unsafe { var_value(assigns, *q) }.is_false_for(*q) {
+                        c01[1] = *q;
+                        *q = false_lit;
+                        debug_assert_ne!((!c01[1]).index(), p.index());
+                        watches[(!c01[1]).index()].push(w);
                         continue 'next_clause;
                     }
                 }
 
                 // No new watch: the clause is unit under the assignment, or conflicting.
-                ws[j] = w;
+                // SAFETY: `j < i <= end`, as above.
+                unsafe { put_watcher(&mut ws, j, w) };
                 j += 1;
-                if lit_value(&self.assigns, first) == LBool::False {
+                if unsafe { var_value(assigns, first) }.is_false_for(first) {
                     confl = Some(cr);
-                    self.qhead = self.trail.len();
+                    *qhead = trail.len();
                     // Copy the remaining watches.
-                    while i < end {
-                        ws[j] = ws[i];
-                        j += 1;
-                        i += 1;
-                    }
+                    ws.copy_within(i..end, j);
+                    j += end - i;
+                    i = end;
                 } else {
-                    self.unchecked_enqueue(first, Some(cr));
+                    // `unchecked_enqueue(first, Some(cr))`, on the borrowed fields.
+                    let v = first.var().index();
+                    debug_assert!(assigns[v].is_undef());
+                    assigns[v] = LBool::from_bool(!first.sign());
+                    level[v] = current_level;
+                    reason[v] = cr;
+                    trail.push(first);
                 }
             }
             ws.truncate(j);
-            debug_assert!(self.watches[p.index()].is_empty());
-            self.watches[p.index()] = ws;
+            debug_assert!(watches[p.index()].is_empty());
+            watches[p.index()] = ws;
         }
         self.stats.propagations += num_props;
         self.simp_db_props -= num_props as i64;
@@ -1123,7 +1193,9 @@ impl Solver {
         debug_assert!(current > 0);
         let mut path_c = 0usize;
         let mut p: Option<Lit> = None;
-        let mut out_learnt: Vec<Lit> = vec![Lit(0)]; // (leave room for the asserting literal)
+        let mut out_learnt = std::mem::take(&mut self.learnt_buf);
+        out_learnt.clear();
+        out_learnt.push(Lit(0)); // (leave room for the asserting literal)
         let mut index = self.trail.len();
         let mut confl = Some(confl);
 
@@ -1157,7 +1229,7 @@ impl Solver {
             }
             let lit = self.trail[index];
             p = Some(lit);
-            confl = self.reason[lit.var().index()];
+            confl = self.reason[lit.var().index()].get();
             self.seen[lit.var().index()] = false;
             path_c -= 1;
             if path_c == 0 {
@@ -1181,7 +1253,7 @@ impl Solver {
                 j = 1;
                 for i in 1..n {
                     let l = out_learnt[i];
-                    if self.reason[l.var().index()].is_none() || !self.lit_redundant(l, abstract_levels) {
+                    if self.reason[l.var().index()] == CRef::UNDEF || !self.lit_redundant(l, abstract_levels) {
                         out_learnt[j] = l;
                         j += 1;
                     }
@@ -1191,7 +1263,7 @@ impl Solver {
                 j = 1;
                 for i in 1..n {
                     let l = out_learnt[i];
-                    match self.reason[l.var().index()] {
+                    match self.reason[l.var().index()].get() {
                         None => {
                             out_learnt[j] = l;
                             j += 1;
@@ -1267,13 +1339,13 @@ impl Solver {
         self.analyze_stack.push(p);
         let top = self.analyze_toclear.len();
         while let Some(&last) = self.analyze_stack.last() {
-            let r = self.reason[last.var().index()].expect("lit_redundant: literal without a reason");
+            let r = self.reason[last.var().index()].get().expect("lit_redundant: literal without a reason");
             self.analyze_stack.pop();
             let c = self.ca.lits(r);
             for &q in &c[1..] {
                 let v = q.var().index();
                 if !self.seen[v] && self.level[v] > 0 {
-                    if self.reason[v].is_some() && (abstract_level(self.level[v]) & abstract_levels) != 0 {
+                    if self.reason[v] != CRef::UNDEF && (abstract_level(self.level[v]) & abstract_levels) != 0 {
                         self.seen[v] = true;
                         self.analyze_stack.push(q);
                         self.analyze_toclear.push(q);
@@ -1361,13 +1433,13 @@ impl Solver {
         // reference survives.
         for i in 0..self.trail.len() {
             let v = self.trail[i].var().index();
-            if let Some(r) = self.reason[v] {
+            if let Some(r) = self.reason[v].get() {
                 if self.ca.reloced(r) || self.locked(r) {
                     let mut r = r;
                     self.ca.reloc(&mut r, to);
-                    self.reason[v] = Some(r);
+                    self.reason[v] = r;
                 } else {
-                    self.reason[v] = None;
+                    self.reason[v] = CRef::UNDEF;
                 }
             }
         }
@@ -1431,7 +1503,7 @@ impl Solver {
         assert_eq!(actual, expected, "watch lists vs clause database");
 
         for &p in &self.trail {
-            if let Some(r) = self.reason[p.var().index()] {
+            if let Some(r) = self.reason[p.var().index()].get() {
                 assert!(!self.ca.deleted(r) && !self.ca.reloced(r), "reason of {p} is not live");
                 assert_eq!(self.ca.lits(r)[0], p, "reason of {p} does not have it at c[0]");
             }
@@ -1477,6 +1549,7 @@ impl Solver {
                     self.cla_bump_activity(cr);
                     self.unchecked_enqueue(learnt[0], Some(cr));
                 }
+                self.learnt_buf = learnt;
 
                 self.var_decay_activity();
                 self.cla_decay_activity();
@@ -1627,7 +1700,7 @@ mod tests {
         s.unchecked_enqueue(l(-2), None);
         assert_eq!(s.propagate(), Some(b));
         assert_eq!(s.value(l(3)), LBool::True);
-        assert_eq!(s.reason[2], Some(a));
+        assert_eq!(s.reason[2], a);
         assert_eq!(s.level[2], 2);
         assert_eq!(s.qhead, s.trail.len());
         assert_watch_invariant(&s);
@@ -1829,7 +1902,7 @@ mod tests {
         s.new_decision_level();
         s.unchecked_enqueue(l(-5), None);
         assert_eq!(s.propagate(), None);
-        assert_eq!(s.reason[2], Some(locked));
+        assert_eq!(s.reason[2], locked);
         assert!(s.locked(locked));
 
         // 5 learnts, cla_inc = 1: extra_lim = 0.2. Sorted: the two activity-0
@@ -1845,7 +1918,7 @@ mod tests {
             assert!(s.learnts.contains(&cr));
         }
         assert_eq!(*s.learnts.last().unwrap(), binary, "binary clauses sort last");
-        assert_eq!(s.reason[2], Some(locked), "reason untouched");
+        assert_eq!(s.reason[2], locked, "reason untouched");
         assert_watch_invariant(&s);
 
         // A second round with everything at low activity: only binary and locked survive.
@@ -1886,7 +1959,7 @@ mod tests {
         let before: Vec<(Lit, Vec<Lit>)> = s
             .trail
             .iter()
-            .filter_map(|&p| s.reason[p.var().index()].map(|r| (p, s.ca.lits(r).to_vec())))
+            .filter_map(|&p| s.reason[p.var().index()].get().map(|r| (p, s.ca.lits(r).to_vec())))
             .collect();
         assert_eq!(before.len(), 4);
         assert!(s.locked(kept));
@@ -1899,7 +1972,7 @@ mod tests {
         let after: Vec<(Lit, Vec<Lit>)> = s
             .trail
             .iter()
-            .filter_map(|&p| s.reason[p.var().index()].map(|r| (p, s.ca.lits(r).to_vec())))
+            .filter_map(|&p| s.reason[p.var().index()].get().map(|r| (p, s.ca.lits(r).to_vec())))
             .collect();
         assert_eq!(after, before, "every reason survives with the same literals");
         assert_ne!(s.learnts[0], kept, "the clause moved");
@@ -1964,7 +2037,7 @@ mod tests {
         s.new_decision_level();
         s.unchecked_enqueue(l(-3), None);
         assert_eq!(s.propagate(), None);
-        let c2 = s.reason[3].expect("x4 is implied");
+        let c2 = s.reason[3].get().expect("x4 is implied");
         assert_eq!(s.ca.lits(c2), &[l(4), l(3), l(-2)]);
 
         let mark = |s: &mut Solver, lits: &[Lit]| {

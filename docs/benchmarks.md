@@ -578,3 +578,218 @@ uuf50-218 (all 1,000 and 200 of uuf100-430 in the ignored tests). Every run also
 answer, statistics and model with and without a proof, and the text and binary proofs
 step by step. When `bench/drat-trim/drat-trim` exists, 164 random proofs and the CLI's
 proofs are also verified with it; otherwise those tests print that they were skipped.
+
+## Phase 7: profile-guided tuning
+
+Phase 6 matched C++ MiniSat 2.2.0 decision for decision but was about 1.4× slower on the
+250-variable sets (uf250-1065: 48.6 s vs 67.5 s; uuf250-1065: 215.7 s vs 302.1 s). Since the
+search is identical, the whole difference is the cost per operation. Phase 7 removes it
+without changing the search: every change below keeps the order of floating-point
+operations, comparisons, clause literals and watchers, and was checked against the C++
+statistics on uuf100-430 and flat200-479 before it was kept.
+
+### Method
+
+- **Profiles**: macOS `/usr/bin/sample <pid> 60 1` (1 ms interval) over a whole run of
+  uuf250-046 and uuf250-09 (two of the heaviest uuf250-1065 instances), for our binary
+  (built with `CARGO_PROFILE_RELEASE_DEBUG=true` and, for the profile only,
+  `#[inline(never)]` on `analyze`, `lit_redundant`, `var_bump_activity`, `cancel_until`,
+  `pick_branch_lit`, `reduce_db`, `simplify`, `garbage_collect` and `search`, so that they
+  show up as their own frames as in the C++ binary) and for the unmodified C++
+  `core/minisat_release`. Counts are top-of-stack samples. The C++ binary inlines its heap
+  into `analyze` and `cancelUntil`, so the heap and the VSIDS bump are grouped with
+  `analyze` on both sides.
+- **Timing**: a fixed subset of ten uuf250-1065 instances (01, 021, 031, 033, 034, 051,
+  053, 079, 081, 092; 3.9–5.0 s each in phase 6), run sequentially (never in parallel),
+  each binary once per instance per round, the order of the binaries rotated on every
+  instance so that the runs being compared are seconds apart; 3 rounds. Each run is
+  wrapped in `/usr/bin/time -l`, which on Apple Silicon also reports the process's
+  **cycles elapsed** and **instructions retired**. The machine was shared with other jobs
+  during part of this phase (load average up to 50), so the primary measure is cycles
+  (insensitive to time slicing), with instructions as a deterministic second measure; the
+  per-round ratio to a reference binary is reported as the median over the rounds. Every
+  run's conflicts and propagations are compared between binaries (no mismatch in any run).
+- **Noise**: two copies of the same binary differ by 0.3 % in median wall time; the
+  per-round cycle ratio between two binaries varies by about ±1 % (±0.1 % for
+  instructions). Wall time on an idle machine varies by 1–2 % per round. Changes below
+  about 1 % in cycles are therefore not resolved individually.
+
+### Profile before and after
+
+Samples (1 ms) over whole runs; percentages are of the run's total. "Other" includes start-up,
+parsing and a sampling artefact (`_dyld_start`, 200–320 samples on some Rust runs).
+
+uuf250-046 (1,143,882 conflicts):
+
+| function (group) | phase 6 Rust | C++ | phase 7 Rust | C++ (same session) |
+|---|---:|---:|---:|---:|
+| `propagate` | 5192 (76.3 %) | 3608 (72.6 %) | 3663 (67.9 %) | 3487 (72.1 %) |
+| `analyze` + VSIDS bump + heap | 801 (11.8 %) | 795 (16.0 %) | 902 (16.7 %) | 782 (16.2 %) |
+| `lit_redundant` | 219 (3.2 %) | 238 (4.8 %) | 222 (4.1 %) | 247 (5.1 %) |
+| `cancel_until` | 89 (1.3 %) | 102 (2.1 %) | 86 (1.6 %) | 102 (2.1 %) |
+| `reduce_db` (sort, `locked`) | 99 (1.5 %) | 106 (2.1 %) | 94 (1.7 %) | 83 (1.7 %) |
+| garbage collection (`reloc`) | 15 (0.2 %) | 56 (1.1 %) | 20 (0.4 %) | 60 (1.2 %) |
+| `pick_branch_lit` | 9 (0.1 %) | 43 (0.9 %) | 14 (0.3 %) | 47 (1.0 %) |
+| other | 382 (5.6 %) | 19 (0.4 %) | 390 (7.2 %) | 30 (0.6 %) |
+| total | 6806 | 4967 | 5391 | 4838 |
+
+uuf250-09 (1,129,424 conflicts):
+
+| function (group) | phase 6 Rust | C++ | phase 7 Rust | C++ (same session) |
+|---|---:|---:|---:|---:|
+| `propagate` | 5665 (77.1 %) | 4350 (73.0 %) | 3356 (70.8 %) | 3498 (73.0 %) |
+| `analyze` + VSIDS bump + heap | 984 (13.4 %) | 942 (15.8 %) | 882 (18.6 %) | 751 (15.7 %) |
+| `lit_redundant` | 228 (3.1 %) | 302 (5.1 %) | 225 (4.7 %) | 224 (4.7 %) |
+| `cancel_until` | 117 (1.6 %) | 118 (2.0 %) | 77 (1.6 %) | 103 (2.2 %) |
+| `reduce_db` (sort, `locked`) | 132 (1.8 %) | 97 (1.6 %) | 97 (2.0 %) | 69 (1.4 %) |
+| garbage collection (`reloc`) | 25 (0.3 %) | 72 (1.2 %) | 28 (0.6 %) | 62 (1.3 %) |
+| `pick_branch_lit` | 16 (0.2 %) | 57 (1.0 %) | 16 (0.3 %) | 50 (1.0 %) |
+| other | 181 (2.5 %) | 20 (0.3 %) | 59 (1.2 %) | 33 (0.7 %) |
+| total | 7348 | 5958 | 4740 | 4790 |
+
+(The first C++ profile of uuf250-09 ran while the machine was busier; its sample total is
+inflated, the shares are not.)
+
+What the phase 6 profile showed: everything outside `propagate` already cost the same as in
+C++ (analyze group plus `lit_redundant`: 1020 samples against 1033 on uuf250-046), and
+`propagate` alone accounted for the difference (+1584 of +1839 samples). The disassembly of
+its inner loop showed why:
+
+- each literal test `lit_value(l) == LBool::True` was a load plus two branches (on the sign,
+  then on the value), because `LBool` was an enum without fixed discriminants and `!v` a
+  `match`. C++ compares the `lbool` byte with the literal's sign bit;
+- the loop reloaded `assigns`' pointer and length after every push to another watch list
+  (the fields were reached through `&mut self`);
+- bounds checks on `ws[i]`, `ws[j]`, on the clause header and slice, on `c[0]` and `c[1]`,
+  on every `assigns[..]`, and on `level` / `reason` in the inlined `unchecked_enqueue`;
+- `reason` was `Vec<Option<CRef>>`: an 8-byte store of a tag and the reference.
+
+After phase 7 `propagate` takes slightly *fewer* samples than C++'s and the analyze group
+slightly more (the profile build's `#[inline(never)]` on `var_bump_activity` adds a call per
+bumped variable there that the normal build inlines).
+
+### Changes and their effect
+
+Cumulative, in the order they were made. "Wall" is from an early run on a lightly loaded
+machine; "cycles" and "instructions" are the median per-round ratios of the new binary to
+the previous step on the ten-instance subset (negative = faster / fewer).
+
+| step | change | wall | cycles | instructions |
+|---|---|---:|---:|---:|
+| B | `LBool` gets MiniSat's discriminants (`#[repr(u8)]`, `True = 0`, `False = 1`, `Undef = 2`) and the branch-free tests `is_true_for(l)` / `is_false_for(l)` (`assigns[v] as u8 == sign` / `== sign ^ 1`), used in `propagate` | −19.6 % | | |
+| C | `propagate` destructures `self` into disjoint borrows of `ca`, `watches`, `assigns`, `level`, `reason`, `trail`, `qhead` and inlines `unchecked_enqueue` | | −1.3 % | +1.3 % |
+| D | `reason: Vec<CRef>` with `CRef::UNDEF = u32::MAX` (MiniSat's `CRef_Undef`) instead of `Vec<Option<CRef>>` | | −0.5 % | −1.6 % |
+| E | heap `indices: Vec<u32>` with an `ABSENT` sentinel instead of `Vec<Option<usize>>` | | +0.2 % | −0.3 % |
+| F | `analyze` builds the learnt clause in a buffer that `search` hands back (`learnt_buf`), instead of a new `Vec` per conflict | | −3.9 % | −6.2 % |
+| G0 | `propagate` splits the clause once with `split_at_mut(2)` and scans `c[2..]` with an iterator (one length check per clause instead of three, none in the scan) | | +0.9 % | −2.6 % |
+| G1 | unsafe: clause lookup without bounds checks (`ClauseAllocator::lits_mut_unchecked`) | | −0.4 % | −4.4 % |
+| G2 | unsafe: the watch-list read/write cursors without bounds checks (`put_watcher`, `get_unchecked(i)`); the tail copy after a conflict uses `copy_within` | | −1.9 % | −7.2 % |
+| G3 | unsafe: `assigns` reads in `propagate` without bounds checks (`var_value`) | | −1.7 % | −7.7 % |
+| H | `assigns`, `level`, `reason` taken as slices in `propagate` (pointer and length stay in registers) | | −1.3 % | +0.4 % |
+| P | `Cargo.toml`: `[profile.release] codegen-units = 1`, `panic = "abort"` | | −2.3 % | −7.2 % |
+
+Steps C–G3 together: −8.4 % cycles and −25.7 % instructions relative to step B.
+
+`Cargo.toml` options, measured one at a time on top of step H (cycles / instructions vs
+H): `codegen-units = 1` +1.0 % / −1.8 %; `lto = "fat"` +1.6 % / −0.5 %; `panic = "abort"`
+−1.2 % / −3.8 %; `codegen-units = 1` + `panic = "abort"` −2.3 % / −7.2 %; all three
+−0.5 % / −6.4 %. On the phase 6 code, in wall time on a quiet machine: `codegen-units = 1`
+−0.5 %, `lto = "fat"` −0.7 %, `panic = "abort"` −1.6 %, all three −3.7 %. Only
+`codegen-units = 1` with `panic = "abort"` is kept. Tests are unaffected by `panic`
+(cargo builds them with unwinding). `-C target-cpu=native` was not used (the C++ build
+does not use `-march=native`) and not measured.
+
+### What the unsafe code buys
+
+The unsafe accesses are all in `Solver::propagate` and its helpers; each has a `// SAFETY:`
+comment stating the invariant and a `debug_assert!` of the same condition, so the debug
+test suite checks them.
+
+| unsafe site | invariant | effect (step) |
+|---|---|---|
+| `ClauseAllocator::lits_mut_unchecked` (`clause.rs`), called once per inspected clause | the `CRef` comes from a watcher in a clean list, hence is a live clause of the arena (watchers of deleted clauses are dropped by `clean_all_watches` at the start of `propagate`; garbage collection relocates every kept watcher) | G1: −0.4 % cycles, −4.4 % instructions |
+| `put_watcher` and `ws.get_unchecked(i)` (`solver.rs`) | `j <= i < ws.len()` throughout the watch-list loop | G2: −1.9 % cycles, −7.2 % instructions |
+| `var_value` (`solver.rs`), four call sites in `propagate` | every literal in a clause or watcher has a declared variable (`add_clause` asserts it; learnt clauses are made of trail literals), so it indexes `assigns` | G3: −1.7 % cycles, −7.7 % instructions |
+
+Ablation on the final code (same `Cargo.toml`, propagate with step G0's safe code instead
+of G1–G3), ten-instance subset, 3 rounds on a quiet machine:
+
+| binary | wall (s) | cycles (10⁹) | instructions (10⁹) |
+|---|---:|---:|---:|
+| phase 6 | 46.77 | 179.6 | 267.0 |
+| phase 7 without the unsafe accesses | 34.33 | 131.2 | 217.3 |
+| phase 7 | 33.41 | 128.1 | 190.0 |
+| C++ MiniSat 2.2.0 | 33.36 | 128.0 | 171.3 |
+
+The unsafe accesses are worth 2.7 % of wall time (2.4 % of cycles, 12.5 % of
+instructions); the safe changes give the other 26 %.
+
+### What did not help
+
+- `lto = "fat"`: no gain on its own or on top of the other options (the crate is a single
+  compilation unit for the hot code anyway); not kept.
+- `codegen-units = 1` alone: within noise; it only pays together with `panic = "abort"`.
+- Step E (4-byte heap indices) and step D (4-byte reasons): within noise on time, kept for
+  the smaller memory footprint and because they follow MiniSat's representation.
+- Step G0 (`split_at_mut`): fewer instructions but no measurable time change by itself;
+  kept because G1 builds on it.
+- Bounds checks outside `propagate` (`analyze`, `lit_redundant`, the heap) were left in
+  place: that whole group already costs about what C++'s does, and making it unchecked
+  could save at most a fraction of its 20 % share.
+
+### Result: comparison with C++ MiniSat 2.2.0 after phase 7
+
+`scripts/compare-minisat.sh` on every set, after phase 7 (same machine, load average 4–8
+from other jobs; single sequential runs, C++ and Rust alternating per instance, process
+start-up and parsing included):
+
+| set | instances | answer agreement | identical conflicts / decisions / propagations | conflicts (both) | time C++ (s) | time Rust (s) | Rust / C++ | phase 6 Rust / C++ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| uf20-91 | 1000 | 1000 | 1000 | 5691 | 3.222 | 3.305 | 1.026 | 0.996 |
+| uf50-218 | 1000 | 1000 | 1000 | 29026 | 3.188 | 3.232 | 1.014 | 0.976 |
+| uuf50-218 | 1000 | 1000 | 1000 | 63092 | 3.362 | 3.379 | 1.005 | 0.985 |
+| uf100-430 | 1000 | 1000 | 1000 | 217308 | 3.758 | 3.911 | 1.041 | 1.022 |
+| uuf100-430 | 1000 | 1000 | 1000 | 479688 | 4.383 | 4.492 | 1.025 | 1.067 |
+| uf250-1065 | 100 | 100 | 100 | 11067356 | 50.165 | 50.252 | **1.002** | 1.382 |
+| uuf250-1065 | 100 | 100 | 100 | 46917179 | 222.837 | 223.736 | **1.004** | 1.394 |
+| flat200-479 (GCP) | 100 | 100 | 100 | 76719 | 0.966 | 0.953 | 0.986 | 1.071 |
+| logistics (planning) | 4 | 4 | 4 | 653 | 0.020 | 0.023 | 1.129 | 1.182 |
+| blocksworld (planning) | 7 | 7 | 7 | 2709 | 0.081 | 0.098 | 1.210 | 1.299 |
+| ais (all-interval series) | 4 | 4 | 4 | 201 | 0.013 | 0.013 | 1.046 | 1.014 |
+| aim (DIMACS) | 72 | 72 | 72 | 3523 | 0.243 | 0.250 | 1.026 | 1.023 |
+
+With options, on uuf100-430 and flat200-479 (all instances identical in answer, conflicts,
+decisions and propagations):
+
+| set | options | conflicts (both) | time C++ (s) | time Rust (s) | Rust / C++ |
+|---|---|---:|---:|---:|---:|
+| uuf100-430 | `-ccmin-mode=1` | 479733 | 4.216 | 4.175 | 0.990 |
+| uuf100-430 | `-phase-saving=1` | 473813 | 4.339 | 4.389 | 1.012 |
+| uuf100-430 | `-rnd-freq=0.05 -rnd-seed=12345 -rnd-init` | 531654 | 4.403 | 4.459 | 1.013 |
+| flat200-479 | `-ccmin-mode=1` | 64088 | 0.799 | 0.817 | 1.022 |
+| flat200-479 | `-phase-saving=1` | 68149 | 0.848 | 0.873 | 1.030 |
+| flat200-479 | `-rnd-freq=0.05 -rnd-seed=12345 -rnd-init` | 74084 | 0.892 | 0.938 | 1.051 |
+
+On the two 250-variable sets together the ratio goes from 1.39 (phase 6) to **1.004**
+(273.0 s C++, 274.0 s Rust): within the run-to-run noise, the Rust solver is now as fast as
+the C++ one. The ten-instance subset agrees (wall 33.41 s vs 33.36 s, cycles 128.1 vs
+128.0 × 10⁹). The Rust binary still executes about 11 % more instructions than the C++ one
+on that subset (190.0 vs 171.3 × 10⁹), mostly the bounds checks left in `analyze`,
+`lit_redundant` and the heap, but at the same number of cycles: the search is bound by
+memory latency (watch lists and clause headers), not by instruction count.
+
+The small sets take a few milliseconds per instance, so their totals measure process
+start-up and parsing more than the search, and their ratios move by a few percent between
+runs (uf20-91: 0.996 in phase 6, 1.026 now, for the same search). The planning sets total
+0.02–0.1 s.
+
+DRAT proofs after phase 7 (`scripts/check-drat.sh`, 8 parallel jobs):
+
+| set | format | UNSAT | VERIFIED | (a) = (b) | solve (a) (s) | solve (b) (s) | drat-trim total (s) | proofs total |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| uuf100-430 | text | 1000 | 1000 | 1000 | 4.42 | 4.92 | 24.64 | 19.5 MiB |
+| uuf250-1065 | binary | 100 | 100 | 100 | 238.85 | 243.01 | 125.94 | 2.14 GiB |
+
+The proofs have the same total and maximum sizes as in phase 6 (the search, hence the lemma
+sequence, did not change); the uuf250-1065 solve time with 8 parallel jobs went from 326 s
+to 239 s.

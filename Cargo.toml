@@ -16,3 +16,10 @@ path = "src/main.rs"
 
 [dev-dependencies]
 splr = "0.19"
+
+# Measured in phase 7 (docs/benchmarks.md): one codegen unit and no unwinding make the
+# solver about 3.5% faster in CPU cycles on uuf250-1065; fat LTO added nothing on top.
+# Tests ignore `panic` (cargo always builds them with unwinding).
+[profile.release]
+codegen-units = 1
+panic = "abort"

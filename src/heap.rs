@@ -1,7 +1,8 @@
 //! A binary min-heap of variables: a port of MiniSat 2.2's `mtl/Heap.h`.
 //!
 //! The heap holds variable indices. `indices[v]` is the position of `v` in `heap`,
-//! or `None` when `v` is absent. The index arithmetic (`left`, `right`, `parent`)
+//! or `ABSENT` when `v` is absent (MiniSat's `-1`; a `u32` keeps the table at 4
+//! bytes per variable where `Option<usize>` takes 16). The index arithmetic (`left`, `right`, `parent`)
 //! and the two percolation loops are MiniSat's, line for line, so that ties
 //! between equal keys break exactly as in the C++ code.
 //!
@@ -19,6 +20,9 @@
 //! call, and it must always be handed the same logical array.
 
 use crate::types::Var;
+
+/// `indices[v]` of a variable not in the heap.
+const ABSENT: u32 = u32::MAX;
 
 /// MiniSat's `VarOrderLt`: `x` comes before `y` if its activity is higher.
 #[inline]
@@ -46,8 +50,8 @@ fn parent(i: usize) -> usize {
 pub struct Heap {
     /// Heap of variable indices.
     heap: Vec<u32>,
-    /// Position of each variable in `heap`, `None` if absent.
-    indices: Vec<Option<usize>>,
+    /// Position of each variable in `heap`, [`ABSENT`] if absent.
+    indices: Vec<u32>,
 }
 
 impl Heap {
@@ -65,11 +69,11 @@ impl Heap {
                 break;
             }
             self.heap[i] = self.heap[p];
-            self.indices[self.heap[p] as usize] = Some(i);
+            self.indices[self.heap[p] as usize] = i as u32;
             i = p;
         }
         self.heap[i] = x;
-        self.indices[x as usize] = Some(i);
+        self.indices[x as usize] = i as u32;
     }
 
     fn percolate_down(&mut self, act: &[f64], mut i: usize) {
@@ -84,11 +88,11 @@ impl Heap {
                 break;
             }
             self.heap[i] = self.heap[child];
-            self.indices[self.heap[i] as usize] = Some(i);
+            self.indices[self.heap[i] as usize] = i as u32;
             i = child;
         }
         self.heap[i] = x;
-        self.indices[x as usize] = Some(i);
+        self.indices[x as usize] = i as u32;
     }
 
     pub fn len(&self) -> usize {
@@ -100,7 +104,7 @@ impl Heap {
     }
 
     pub fn in_heap(&self, v: Var) -> bool {
-        matches!(self.indices.get(v.index()), Some(Some(_)))
+        self.indices.get(v.index()).is_some_and(|&i| i != ABSENT)
     }
 
     /// The element at heap position `index` (MiniSat's `operator[]`).
@@ -111,13 +115,17 @@ impl Heap {
     /// Restores the heap after the key of `v` *decreased* in heap order, i.e.
     /// its activity increased (MiniSat's `decrease`).
     pub fn decrease(&mut self, act: &[f64], v: Var) {
-        let i = self.indices[v.index()].expect("decrease: variable not in heap");
+        let i = self.indices[v.index()];
+        assert!(i != ABSENT, "decrease: variable not in heap");
+        let i = i as usize;
         self.percolate_up(act, i);
     }
 
     /// Restores the heap after the activity of `v` decreased (MiniSat's `increase`).
     pub fn increase(&mut self, act: &[f64], v: Var) {
-        let i = self.indices[v.index()].expect("increase: variable not in heap");
+        let i = self.indices[v.index()];
+        assert!(i != ABSENT, "increase: variable not in heap");
+        let i = i as usize;
         self.percolate_down(act, i);
     }
 
@@ -125,10 +133,10 @@ impl Heap {
     pub fn insert(&mut self, act: &[f64], v: Var) {
         let n = v.index();
         if self.indices.len() < n + 1 {
-            self.indices.resize(n + 1, None);
+            self.indices.resize(n + 1, ABSENT);
         }
         debug_assert!(!self.in_heap(v));
-        self.indices[n] = Some(self.heap.len());
+        self.indices[n] = u32::try_from(self.heap.len()).expect("heap exceeds u32 positions");
         self.heap.push(v.0);
         self.percolate_up(act, self.heap.len() - 1);
     }
@@ -141,8 +149,8 @@ impl Heap {
         let x = self.heap[0];
         let last = *self.heap.last().expect("remove_min on an empty heap");
         self.heap[0] = last;
-        self.indices[last as usize] = Some(0);
-        self.indices[x as usize] = None;
+        self.indices[last as usize] = 0;
+        self.indices[x as usize] = ABSENT;
         self.heap.pop();
         if self.heap.len() > 1 {
             self.percolate_down(act, 0);
@@ -154,14 +162,14 @@ impl Heap {
     /// then heapifies bottom-up (MiniSat's `build`).
     pub fn build(&mut self, act: &[f64], ns: &[Var]) {
         for &x in &self.heap {
-            self.indices[x as usize] = None;
+            self.indices[x as usize] = ABSENT;
         }
         self.heap.clear();
         for (i, &v) in ns.iter().enumerate() {
             if self.indices.len() < v.index() + 1 {
-                self.indices.resize(v.index() + 1, None);
+                self.indices.resize(v.index() + 1, ABSENT);
             }
-            self.indices[v.index()] = Some(i);
+            self.indices[v.index()] = u32::try_from(i).expect("heap exceeds u32 positions");
             self.heap.push(v.0);
         }
         for i in (0..self.heap.len() / 2).rev() {
@@ -172,7 +180,7 @@ impl Heap {
     /// Empties the heap.
     pub fn clear(&mut self) {
         for &x in &self.heap {
-            self.indices[x as usize] = None;
+            self.indices[x as usize] = ABSENT;
         }
         self.heap.clear();
     }
@@ -181,12 +189,12 @@ impl Heap {
     #[cfg(test)]
     fn check(&self, act: &[f64]) {
         for (i, &x) in self.heap.iter().enumerate() {
-            assert_eq!(self.indices[x as usize], Some(i));
+            assert_eq!(self.indices[x as usize], i as u32);
             if i > 0 {
                 assert!(!lt(act, x, self.heap[parent(i)]), "heap property violated at {i}");
             }
         }
-        let present = self.indices.iter().filter(|i| i.is_some()).count();
+        let present = self.indices.iter().filter(|&&i| i != ABSENT).count();
         assert_eq!(present, self.heap.len());
     }
 }

@@ -108,12 +108,18 @@ impl fmt::Display for Lit {
 }
 
 /// A three-valued boolean, as MiniSat's `lbool`.
+///
+/// The discriminants are MiniSat's (`l_True = 0`, `l_False = 1`, `l_Undef = 2`), so
+/// that the value of a literal can be tested with one comparison: a literal `l` of
+/// an assigned variable is true iff `assigns[l.var()] as u8 == l.sign() as u8`
+/// ([`LBool::is_true_for`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
 pub enum LBool {
-    True,
-    False,
+    True = 0,
+    False = 1,
     #[default]
-    Undef,
+    Undef = 2,
 }
 
 impl LBool {
@@ -136,6 +142,20 @@ impl LBool {
     #[inline]
     pub fn is_undef(self) -> bool {
         self == LBool::Undef
+    }
+
+    /// Whether the literal `l`, whose variable has this value, is true: the
+    /// branch-free form of `(if l.sign() { !self } else { self }) == LBool::True`.
+    #[inline]
+    pub fn is_true_for(self, l: Lit) -> bool {
+        self as u8 == (l.0 & 1) as u8
+    }
+
+    /// Whether the literal `l`, whose variable has this value, is false: the
+    /// branch-free form of `(if l.sign() { !self } else { self }) == LBool::False`.
+    #[inline]
+    pub fn is_false_for(self, l: Lit) -> bool {
+        self as u8 == ((l.0 & 1) ^ 1) as u8
     }
 }
 
@@ -191,6 +211,17 @@ mod tests {
         assert_eq!(Lit::from_dimacs(i32::MAX).unwrap().to_dimacs(), i32::MAX);
         assert_eq!(Lit::from_dimacs(-i32::MAX).unwrap().to_dimacs(), -i32::MAX);
         assert_eq!(Var(0).to_dimacs(), 1);
+    }
+
+    #[test]
+    fn lbool_literal_tests_agree_with_negation() {
+        for v in [LBool::True, LBool::False, LBool::Undef] {
+            for l in [Lit(6), Lit(7)] {
+                let value = if l.sign() { !v } else { v };
+                assert_eq!(v.is_true_for(l), value == LBool::True, "{v:?} {l:?}");
+                assert_eq!(v.is_false_for(l), value == LBool::False, "{v:?} {l:?}");
+            }
+        }
     }
 
     #[test]

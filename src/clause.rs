@@ -38,6 +38,18 @@ use crate::types::Lit;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CRef(pub u32);
 
+impl CRef {
+    /// MiniSat's `CRef_Undef`: refers to no clause. It is never the offset of a
+    /// clause, because [`ClauseAllocator::alloc`] keeps the arena below `u32::MAX` words.
+    pub const UNDEF: CRef = CRef(u32::MAX);
+
+    /// `None` for [`CRef::UNDEF`], `Some(self)` otherwise.
+    #[inline]
+    pub fn get(self) -> Option<CRef> {
+        if self == CRef::UNDEF { None } else { Some(self) }
+    }
+}
+
 const LEARNT_BIT: u32 = 1 << 0;
 const DELETED_BIT: u32 = 1 << 1;
 const MARK_BITS: u32 = 0b11 << 2;
@@ -174,6 +186,24 @@ impl ClauseAllocator {
         let words = &mut self.mem[start..start + size];
         // SAFETY: as in `lits`; the exclusive borrow of `self.mem` is carried over.
         unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<Lit>(), words.len()) }
+    }
+
+    /// [`ClauseAllocator::lits_mut`] without bounds checks, for `Solver::propagate`.
+    ///
+    /// # Safety
+    /// `cr` must be the reference of a clause stored in this arena (returned by
+    /// [`ClauseAllocator::alloc`] and not invalidated by a compaction), so that
+    /// `mem[cr]` is its header and the `size` words after it are its literals.
+    #[inline]
+    pub unsafe fn lits_mut_unchecked(&mut self, cr: CRef) -> &mut [Lit] {
+        let start = cr.0 as usize;
+        debug_assert!(start < self.mem.len());
+        // SAFETY: `start` is a header offset in `mem` (caller's contract).
+        let size = (unsafe { *self.mem.get_unchecked(start) } >> SIZE_SHIFT) as usize;
+        debug_assert!(start + 1 + size <= self.mem.len());
+        // SAFETY: the clause's `size` literals follow its header inside `mem`
+        // (caller's contract), and `Lit` is `#[repr(transparent)]` over `u32` (see `lits`).
+        unsafe { std::slice::from_raw_parts_mut(self.mem.as_mut_ptr().add(start + 1).cast::<Lit>(), size) }
     }
 
     /// Frees a clause: its words are counted as wasted until the next compaction.
