@@ -6,7 +6,14 @@
 //! `-var-decay`, `-cla-decay`, `-rnd-freq`, `-rnd-seed`, `-ccmin-mode`,
 //! `-phase-saving`, `-rnd-init`, `-luby`, `-rfirst`, `-rinc`, `-gc-frac`.
 //!
-//! Exit codes: 10 = SAT, 20 = UNSAT, 1 = error.
+//! A DRAT proof is written with `--proof <path>` (or `--proof=<path>`), in the
+//! format given by `--proof-format text|binary` (default `text`). These two
+//! options use a double dash, so they cannot clash with MiniSat's single-dash
+//! options; they may appear anywhere on the command line. The proof is also
+//! written (and closed) when the answer is SAT.
+//!
+//! Exit codes: 10 = SAT, 20 = UNSAT, 1 = error (including a failure to write the
+//! proof, which is reported after the answer).
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -14,7 +21,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use minisat_rs::dimacs::{self, Cnf};
-use minisat_rs::{LBool, SolveResult, Solver, SolverOptions, check_model};
+use minisat_rs::{DratFormat, DratWriter, LBool, SolveResult, Solver, SolverOptions, check_model};
 
 const LINE_WIDTH: usize = 80;
 
@@ -22,6 +29,10 @@ const USAGE: &str = "usage: rs-minisat [OPTIONS] [FILE]
 
 Reads a DIMACS CNF from FILE, or stdin if absent.
 Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 1 = error.
+
+Proof output:
+  --proof <path>, --proof=<path>  write a DRAT proof to <path>
+  --proof-format text|binary      DRAT format (default: text)
 
 Options (MiniSat 2.2 core syntax and defaults):
   -rnd-init, -no-rnd-init      randomise the initial activity (default: off)
@@ -35,6 +46,52 @@ Options (MiniSat 2.2 core syntax and defaults):
   -rfirst=<int32> [1, imax]    base restart interval (default: 100)
   -ccmin-mode=<int32> [0, 2]   conflict clause minimisation (default: 2)
   -phase-saving=<int32> [0, 2] phase saving level (default: 2)";
+
+/// The proof options: the path and the format.
+#[derive(Debug, Default, PartialEq)]
+struct ProofOptions {
+    path: Option<String>,
+    format: DratFormat,
+}
+
+/// Takes the double-dash proof options out of `args`; returns them and the rest.
+fn parse_proof_options(args: &[String]) -> Result<(ProofOptions, Vec<String>), String> {
+    let mut p = ProofOptions::default();
+    let mut format_given = false;
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let (name, inline) = match a.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_string())),
+            None => (a.as_str(), None),
+        };
+        if name != "--proof" && name != "--proof-format" {
+            rest.push(a.clone());
+            continue;
+        }
+        let value = match inline {
+            Some(v) => v,
+            None => it.next().cloned().ok_or_else(|| format!("option {name} needs a value"))?,
+        };
+        if name == "--proof" {
+            if value.is_empty() {
+                return Err("option --proof needs a path".to_string());
+            }
+            p.path = Some(value);
+        } else {
+            p.format = match value.as_str() {
+                "text" => DratFormat::Text,
+                "binary" => DratFormat::Binary,
+                _ => return Err(format!("invalid proof format '{value}' (expected text or binary)")),
+            };
+            format_given = true;
+        }
+    }
+    if format_given && p.path.is_none() {
+        return Err("--proof-format needs --proof".to_string());
+    }
+    Ok((p, rest))
+}
 
 /// Parses MiniSat-style options; returns the options and the remaining arguments.
 fn parse_options(args: &[String]) -> Result<(SolverOptions, Vec<String>), String> {
@@ -106,7 +163,7 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let (opts, args) = match parse_options(&args) {
+    let (proof_opts, opts, args) = match parse_proof_options(&args).and_then(|(p, rest)| parse_options(&rest).map(|(o, a)| (p, o, a))) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}\n{USAGE}");
@@ -138,11 +195,23 @@ fn main() -> ExitCode {
     };
     let parse_time = parse_start.elapsed();
 
+    let proof = match &proof_opts.path {
+        Some(path) => match File::create(path) {
+            Ok(f) => Some(DratWriter::new(f, proof_opts.format)),
+            Err(e) => {
+                eprintln!("error: cannot create proof file {path}: {e}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    let code = match run(&cnf, &warnings, parse_time.as_secs_f64(), opts, &mut out) {
+    let code = match run(&cnf, &warnings, parse_time.as_secs_f64(), opts, proof, &mut out) {
         Ok(code) => code,
         Err(e) => {
+            let _ = out.flush();
             eprintln!("error: {e}");
             return ExitCode::from(1);
         }
@@ -154,7 +223,14 @@ fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
-fn run(cnf: &Cnf, warnings: &[dimacs::ParseWarning], parse_secs: f64, opts: SolverOptions, out: &mut impl Write) -> io::Result<u8> {
+fn run(
+    cnf: &Cnf,
+    warnings: &[dimacs::ParseWarning],
+    parse_secs: f64,
+    opts: SolverOptions,
+    proof: Option<DratWriter<File>>,
+    out: &mut impl Write,
+) -> io::Result<u8> {
     for w in warnings {
         writeln!(out, "c warning: {w}")?;
     }
@@ -167,6 +243,9 @@ fn run(cnf: &Cnf, warnings: &[dimacs::ParseWarning], parse_secs: f64, opts: Solv
     // (the header's variable count is not used), and every clause is passed to
     // `addClause_` even after the solver became UNSAT.
     let mut solver = Solver::with_options(opts);
+    if let Some(p) = proof {
+        solver.set_proof(Box::new(p));
+    }
     for clause in &cnf.clauses {
         for l in clause {
             while l.var().index() >= solver.num_vars() {
@@ -181,6 +260,10 @@ fn run(cnf: &Cnf, warnings: &[dimacs::ParseWarning], parse_secs: f64, opts: Solv
     let solve_start = Instant::now();
     let result = if solver.simplify() { solver.solve() } else { SolveResult::Unsat };
     let solve_secs = solve_start.elapsed().as_secs_f64();
+    // Flush and close the proof before reporting; a write error is reported
+    // after the answer (exit code 1).
+    let proof_result = solver.flush_proof();
+    drop(solver.take_proof());
 
     let stats = solver.stats();
     writeln!(out, "c solver vars:  {}", solver.num_vars())?;
@@ -208,13 +291,11 @@ fn run(cnf: &Cnf, warnings: &[dimacs::ParseWarning], parse_secs: f64, opts: Solv
             }
             writeln!(out, "s SATISFIABLE")?;
             write_model(out, &model)?;
-            Ok(10)
         }
-        SolveResult::Unsat => {
-            writeln!(out, "s UNSATISFIABLE")?;
-            Ok(20)
-        }
+        SolveResult::Unsat => writeln!(out, "s UNSATISFIABLE")?,
     }
+    proof_result.map_err(|e| io::Error::new(e.kind(), format!("writing the proof failed: {e}")))?;
+    Ok(if result == SolveResult::Sat { 10 } else { 20 })
 }
 
 /// Writes `v` lines no wider than about [`LINE_WIDTH`] characters, ending with `0`.

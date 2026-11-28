@@ -473,3 +473,108 @@ The slowest instance went from 16.5 s (phase 4, `uuf250-046.cnf`) to 8.1 s.
   `Option<CRef>` reasons and `Option<usize>` heap indices instead of MiniSat's packed
   sentinels, and taking each watch list out of its vector with `mem::take` in `propagate`.
   None of this has been measured.
+
+## Phase 6: DRAT proofs
+
+Phase 6 makes the solver certify its UNSAT answers. A [`ProofSink`](../src/proof.rs) set with
+`Solver::set_proof` receives every change to the clause database that a DRAT checker
+needs; `DratWriter` writes them, buffered, to any `std::io::Write`. The command line
+exposes it as `--proof <path>` and `--proof-format text|binary` (default `text`). The
+double-dash spelling keeps these options apart from MiniSat's single-dash ones, which are
+parsed as before.
+
+### Proof formats
+
+- **Text**: one clause per line, DIMACS literals ending in `0`; deletions start with `d `.
+- **Binary** (the format `drat-trim` detects automatically): `a` (0x61) for an addition or
+  `d` (0x64) for a deletion, then each literal as `2 * var + sign` (1-based variable,
+  `sign = 1` for a negative literal) in a little-endian base-128 varint (7 bits per byte,
+  continuation bit 0x80), then a 0 byte.
+
+### What is recorded
+
+As in MiniSat's DRUP patch:
+
+| event | where | written |
+|---|---|---|
+| learnt clause (after minimisation), units included | `search`, right after `analyze` | addition |
+| clause removal: `reduce_db`, and `simplify`'s `remove_satisfied` on learnt and problem clauses | `remove_clause`, before the clause is marked deleted | deletion, with the literals the clause has at that moment |
+| problem clause shortened by level-0 false literals in `add_clause` | `add_clause` | addition of the shortened clause, then deletion of the original (sorted, duplicates removed); if nothing is left, only the empty clause |
+| clause satisfied at level 0 or tautological in `add_clause` | — | nothing |
+| UNSAT: empty clause in `add_clause`, level-0 conflict in `add_clause`, `simplify` or `search` | `add_clause`, `simplify`, `solve` | the empty clause, exactly once |
+
+Deletions are written while the clause's literals can still be read, so garbage collection
+and `reloc_all`, which move clauses, never matter. Watch swaps reorder the literals inside a
+clause, which does not change it as a clause. `reduce_db` never removes a locked (reason)
+clause; `simplify` does remove satisfied clauses at level 0, some of which are reasons of
+level-0 assignments (a debug assertion checks that a locked clause is only ever removed at
+level 0). A checker sees those as deletions of pseudo-unit clauses, which `drat-trim`
+ignores by default, as it does for MiniSat.
+
+The sink only observes. `solve` flushes it on return; a write error is kept (the first
+one) and returned by `Solver::flush_proof`, and the search goes on unchanged. The binary
+prints the answer as usual, then reports the error and exits with code 1. Without a sink
+the cost is a branch on an `Option` per learnt or removed clause.
+
+### Setup
+
+`scripts/check-drat.sh <dir> [-j N] [--binary]` copies each instance without SATLIB's `%`
+trailer, solves it (a) without and (b) with a proof, requires the same answer, conflicts,
+decisions and propagations from (a) and (b), runs `bench/drat-trim/drat-trim <cnf> <proof>`
+on UNSAT answers (it must print `s VERIFIED` and exit 0), and deletes the proof. SAT
+answers are checked against the CNF by the binary itself. Results go to
+`bench/drat/<set>.tsv`. The runs below used `-j 8` on the same Apple M4 Pro, so their
+wall times include contention between the 8 jobs. Times are the sums of per-process wall
+times (process start-up and parsing included); drat-trim ran in its default backward mode.
+
+```bash
+scripts/check-drat.sh bench/satlib/uuf250-1065 -j 8
+scripts/check-drat.sh bench/satlib/uuf100-430 -j 8 --binary
+```
+
+### Results
+
+| set | format | instances | UNSAT | VERIFIED | (a) = (b) | solve (a) (s) | solve (b) (s) | drat-trim total (s) | drat-trim max (s) | proofs total | proof max |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| uuf50-218 | text | 1000 | 1000 | 1000 | 1000 | 3.56 | 3.73 | 22.66 | 0.03 | 1.4 MiB | 4.9 KiB |
+| uuf50-218 | binary | 1000 | 1000 | 1000 | 1000 | 3.67 | 3.86 | 22.85 | 0.03 | 0.6 MiB | 1.8 KiB |
+| uuf100-430 | text | 1000 | 1000 | 1000 | 1000 | 6.00 | 6.33 | 28.02 | 0.07 | 19.5 MiB | 52.1 KiB |
+| uuf100-430 | binary | 1000 | 1000 | 1000 | 1000 | 5.28 | 5.53 | 24.55 | 0.07 | 8.9 MiB | 22.6 KiB |
+| uuf250-1065 | text | 100 | 100 | 100 | 100 | 333.32 | 366.47 | 186.13 | 4.39 | 4.81 GiB | 128.9 MiB |
+| uuf250-1065 | binary | 100 | 100 | 100 | 100 | 326.19 | 329.14 | 123.52 | 2.93 | 2.14 GiB | 57.6 MiB |
+| aim (48 SAT / 24 UNSAT) | text | 72 | 24 | 24 | 72 | 0.29 | 0.31 | 0.55 | 0.03 | 0.1 MiB | 20.3 KiB |
+| uf20-91 | text | 1000 | 0 | — | 1000 | 3.84 | 4.05 | — | — | 0.1 MiB | 0.2 KiB |
+| uf50-218 | text | 1000 | 0 | — | 1000 | 3.66 | 3.77 | — | — | 0.5 MiB | 3.6 KiB |
+| uf100-430 | text | 1000 | 0 | — | 1000 | 4.24 | 4.42 | — | — | 8.0 MiB | 45.6 KiB |
+| uf250-1065 | text | 100 | 0 | — | 100 | 71.35 | 76.86 | — | — | 1.16 GiB | 61.8 MiB |
+| flat200-479 | text | 100 | 0 | — | 100 | 1.16 | 1.21 | — | — | 6.9 MiB | 0.7 MiB |
+| logistics, blocksworld, ais | text | 15 | 0 | — | 15 | 0.15 | 0.15 | — | — | 0.8 MiB | 0.5 MiB |
+
+Every UNSAT proof is verified by drat-trim, in both formats, and no instance differs
+between (a) and (b) in answer, conflicts, decisions or propagations. (SAT proofs are
+partial — every lemma written up to the model — and are not checked.)
+
+Run alone (`-j 1`) on uuf100-430, the solve time goes from 4.53 s without a proof to
+4.68 s with a text proof (+3.3 %, mostly the extra file creation per process). With 8
+parallel jobs on uuf250-1065 the text proof costs about +10 % solve time and the binary
+one about +1 %; the binary proof is 2.2× smaller than the text one and drat-trim checks it
+in two thirds of the time. drat-trim's verification time stays well below the solve time
+(uuf250-1065: 124–186 s against about 330 s).
+
+`scripts/compare-minisat.sh` after this phase still reports identical conflicts,
+decisions and propagations for all of uuf100-430 (1000/1000, 479688 conflicts) and
+flat200-479 (100/100, 76719 conflicts), so the proof code did not change the search.
+
+### Tests
+
+`tests/drat.rs` checks proofs without drat-trim, with a small forward RUP checker in
+`tests/common/rup.rs`: each added lemma must yield a conflict by unit propagation after
+its negation is assigned, deletions are applied (a pseudo-unit deletion is ignored and
+counted, as drat-trim does), and the empty clause must be derived. It reads both formats
+and runs on hand-made instances covering each UNSAT path, on 400 random 3-SAT instances
+at the threshold (default options, the aggressive `reduce_db`/GC options of `stress.rs`,
+and random decisions with each `ccmin_mode` / `phase_saving` mode), and on SATLIB
+uuf50-218 (all 1,000 and 200 of uuf100-430 in the ignored tests). Every run also compares
+answer, statistics and model with and without a proof, and the text and binary proofs
+step by step. When `bench/drat-trim/drat-trim` exists, 164 random proofs and the CLI's
+proofs are also verified with it; otherwise those tests print that they were skipped.

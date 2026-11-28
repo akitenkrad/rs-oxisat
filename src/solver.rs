@@ -15,12 +15,17 @@
 //!   reduction (`reduceDB`) and top-level simplification (`simplify`), all ported
 //!   from MiniSat 2.2's `core/Solver.cc` (phase 5 completed the core).
 //!
+//! Phase 6 adds DRAT proof output ([`Solver::set_proof`], [`crate::proof`]): the
+//! solver reports learnt clauses, clause deletions, clauses shortened at level 0
+//! and the final empty clause to a [`ProofSink`] that the search never reads.
+//!
 //! Setting the environment variable `RS_MINISAT_TRACE=1` when a solver is created
 //! makes it print every decision, conflict and learnt clause to stderr (see
 //! [`Solver::with_options`]).
 
 use crate::clause::{CRef, ClauseAllocator};
 use crate::heap::Heap;
+use crate::proof::ProofSink;
 use crate::sort::sort_by_lt;
 use crate::types::{LBool, Lit, Var};
 
@@ -220,6 +225,23 @@ pub fn luby(y: f64, mut x: i32) -> f64 {
     y.powf(seq as f64)
 }
 
+/// The optional proof sink of a [`Solver`]. A clone of a solver has none (a
+/// sink is an output channel, not state to duplicate).
+#[derive(Default)]
+struct ProofSlot(Option<Box<dyn ProofSink + Send>>);
+
+impl Clone for ProofSlot {
+    fn clone(&self) -> Self {
+        ProofSlot(None)
+    }
+}
+
+impl std::fmt::Debug for ProofSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "Some(<proof sink>)" } else { "None" })
+    }
+}
+
 /// A SAT solver with MiniSat's incremental-construction interface.
 ///
 /// # Watch-list convention (MiniSat 2.2)
@@ -340,6 +362,11 @@ pub struct Solver {
 
     /// Print decisions, conflicts and learnt clauses to stderr (`RS_MINISAT_TRACE=1`).
     trace: bool,
+
+    /// Where the DRAT proof goes, if anywhere ([`Solver::set_proof`]).
+    proof: ProofSlot,
+    /// The empty clause has been written to the proof.
+    proof_empty_written: bool,
 }
 
 impl Default for Solver {
@@ -427,12 +454,55 @@ impl Solver {
             analyze_stack: Vec::new(),
             analyze_toclear: Vec::new(),
             trace,
+            proof: ProofSlot(None),
+            proof_empty_written: false,
         }
     }
 
     /// The options this solver was created with.
     pub fn options(&self) -> &SolverOptions {
         &self.opts
+    }
+
+    /// Sends the DRAT proof of this solver's work to `sink` (see [`crate::proof`]),
+    /// replacing any previous sink. Set it before the first [`Solver::add_clause`]:
+    /// the proof only covers what happens afterwards, and it is relative to the
+    /// clauses added (the input CNF).
+    ///
+    /// The sink only observes; the search is identical with and without one.
+    /// Without a sink the cost is one branch per learnt or removed clause.
+    pub fn set_proof(&mut self, sink: Box<dyn ProofSink + Send>) {
+        self.proof.0 = Some(sink);
+    }
+
+    /// Whether a proof sink is set.
+    pub fn has_proof(&self) -> bool {
+        self.proof.0.is_some()
+    }
+
+    /// Flushes the proof sink and reports the first write error since it was
+    /// set. `Ok(())` without a sink. [`Solver::solve`] flushes on return too, but
+    /// ignores the result, which is kept for this call.
+    pub fn flush_proof(&mut self) -> std::io::Result<()> {
+        match self.proof.0.as_mut() {
+            Some(p) => p.flush(),
+            None => Ok(()),
+        }
+    }
+
+    /// Removes and returns the proof sink (not flushed).
+    pub fn take_proof(&mut self) -> Option<Box<dyn ProofSink + Send>> {
+        self.proof.0.take()
+    }
+
+    /// Writes the empty clause to the proof, once.
+    fn proof_empty_clause(&mut self) {
+        if let Some(p) = self.proof.0.as_mut()
+            && !self.proof_empty_written
+        {
+            p.add(&[]);
+            self.proof_empty_written = true;
+        }
     }
 
     /// Creates a fresh variable (MiniSat's `newVar()` with the default sign and
@@ -500,6 +570,7 @@ impl Solver {
         // As MiniSat: `p` is the last kept literal; sorting puts `x`, `¬x` side by side.
         let mut p: Option<Lit> = None;
         let mut j = 0;
+        let mut dropped_false = false;
         for i in 0..ps.len() {
             let li = ps[i];
             let v = self.value(li);
@@ -510,18 +581,40 @@ impl Solver {
                 ps[j] = li;
                 p = Some(li);
                 j += 1;
+            } else if v == LBool::False {
+                dropped_false = true;
             }
         }
         ps.truncate(j);
 
+        // Proof (as MiniSat's DRUP patch): a clause shortened by level-0 false
+        // literals is added in its short form and the original is deleted. If
+        // nothing is left, the short form is the empty clause and the proof ends
+        // there (the deletion is left out).
+        if dropped_false && let Some(proof) = self.proof.0.as_mut() {
+            proof.add(&ps);
+            if ps.is_empty() {
+                self.proof_empty_written = true;
+            } else {
+                let mut orig = lits.to_vec();
+                orig.sort_unstable();
+                orig.dedup();
+                proof.delete(&orig);
+            }
+        }
+
         match ps.len() {
             0 => {
                 self.ok = false;
+                self.proof_empty_clause();
                 false
             }
             1 => {
                 self.unchecked_enqueue(ps[0], None);
                 self.ok = self.propagate().is_none();
+                if !self.ok {
+                    self.proof_empty_clause();
+                }
                 self.ok
             }
             _ => {
@@ -571,6 +664,11 @@ impl Solver {
         self.cancel_until(0);
         if status == SolveResult::Unsat {
             self.ok = false;
+            self.proof_empty_clause();
+        }
+        if let Some(p) = self.proof.0.as_mut() {
+            // A failure stays in the sink and is reported by `flush_proof`.
+            let _ = p.flush();
         }
         status
     }
@@ -617,6 +715,7 @@ impl Solver {
 
         if !self.ok || self.propagate().is_some() {
             self.ok = false;
+            self.proof_empty_clause();
             return false;
         }
 
@@ -772,7 +871,19 @@ impl Solver {
 
     /// MiniSat's `removeClause`: detach lazily, clear a reason pointing at the
     /// clause, mark it deleted and free its words.
+    ///
+    /// The proof deletion is written first, while the clause's literals are still
+    /// readable: they are its literals at the time of removal.
+    ///
+    /// A locked clause (the reason of an assigned literal) is only ever removed at
+    /// level 0, by `simplify`: `reduce_db` skips locked clauses. A DRAT checker
+    /// sees that deletion as the deletion of a (pseudo) unit clause, which
+    /// `drat-trim` ignores by default.
     fn remove_clause(&mut self, cr: CRef) {
+        debug_assert!(self.decision_level() == 0 || !self.locked(cr), "a locked clause removed above level 0");
+        if let Some(p) = self.proof.0.as_mut() {
+            p.delete(self.ca.lits(cr));
+        }
         self.detach_clause_lazy(cr);
         // Don't leave pointers to freed memory.
         if self.locked(cr) {
@@ -1349,6 +1460,9 @@ impl Solver {
                 if self.trace {
                     let lits: Vec<String> = learnt.iter().map(|l| l.to_dimacs().to_string()).collect();
                     eprintln!("l {bt_level} {}", lits.join(" "));
+                }
+                if let Some(p) = self.proof.0.as_mut() {
+                    p.add(&learnt);
                 }
                 self.cancel_until(bt_level);
                 self.stats.learnts += 1;

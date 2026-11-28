@@ -138,3 +138,67 @@ fn minisat_style_options() {
         assert_eq!(code, 1, "{bad} must be rejected");
     }
 }
+
+fn run_cli(args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_rs-minisat")).args(args).output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+fn temp_path(name: &str) -> std::path::PathBuf {
+    let d = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli");
+    std::fs::create_dir_all(&d).unwrap();
+    d.join(name)
+}
+
+#[test]
+fn proof_option_writes_text_and_binary_drat() {
+    let cnf = temp_path("proof-unsat.cnf");
+    std::fs::write(&cnf, "p cnf 2 4\n1 2 0\n1 -2 0\n-1 2 0\n-1 -2 0\n").unwrap();
+    let text = temp_path("proof-unsat.drat");
+    // Mixed with MiniSat options, in any position, `--proof <path>` form.
+    let (code, out, _) = run_cli(&["-ccmin-mode=1", "--proof", text.to_str().unwrap(), "-no-luby", cnf.to_str().unwrap()]);
+    assert_eq!(code, 20, "{out}");
+    let t = std::fs::read_to_string(&text).unwrap();
+    assert_eq!(t.lines().last(), Some("0"), "{t}");
+
+    let bin = temp_path("proof-unsat.bin");
+    let (code, _, _) = run_cli(&[&format!("--proof={}", bin.display()), "--proof-format=binary", cnf.to_str().unwrap()]);
+    assert_eq!(code, 20);
+    let b = std::fs::read(&bin).unwrap();
+    assert_eq!(b[0], b'a');
+    assert_eq!(&b[b.len() - 2..], &[b'a', 0], "ends with the empty clause");
+}
+
+#[test]
+fn proof_on_sat_instance_is_written_and_closed() {
+    let cnf = temp_path("proof-sat.cnf");
+    std::fs::write(&cnf, "p cnf 2 2\n1 2 0\n-1 0\n").unwrap();
+    let p = temp_path("proof-sat.drat");
+    let (code, out, _) = run_cli(&["--proof", p.to_str().unwrap(), cnf.to_str().unwrap()]);
+    assert_eq!(code, 10, "{out}");
+    let t = std::fs::read_to_string(&p).unwrap();
+    assert!(!t.lines().any(|l| l == "0"), "no empty clause for SAT: {t}");
+}
+
+#[test]
+fn proof_option_errors() {
+    let cnf = temp_path("proof-err.cnf");
+    std::fs::write(&cnf, "p cnf 1 1\n1 0\n").unwrap();
+    let c = cnf.to_str().unwrap();
+    for args in [
+        vec!["--proof"],
+        vec![c, "--proof"],
+        vec!["--proof-format", "text", c],
+        vec!["--proof", "/tmp/x.drat", "--proof-format", "xml", c],
+        vec!["--proof", "/nonexistent-dir/definitely/missing.drat", c],
+        vec!["--proof="],
+    ] {
+        let (code, _, err) = run_cli(&args);
+        assert_eq!(code, 1, "{args:?}: {err}");
+        assert!(err.contains("error"), "{args:?}: {err}");
+    }
+}
