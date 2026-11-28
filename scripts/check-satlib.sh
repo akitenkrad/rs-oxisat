@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Run the release binary on every .cnf in a directory and check the verdicts.
 #
-# usage: scripts/check-satlib.sh <dir> <sat|unsat>
+# usage: scripts/check-satlib.sh <dir> <sat|unsat> [<solver option> ...]
 #   e.g. scripts/check-satlib.sh bench/satlib/uf20-91 sat
+#        scripts/check-satlib.sh bench/satlib/uf20-91 sat -restart=glucose -reduce=lbd
+#
+# Solver options (MiniSat syntax) are passed to every run. A SAT answer's model
+# is checked against the CNF by the binary itself, which aborts on a bad model.
 #
 # Expects exit code 10 for sat and 20 for unsat. Prints a pass/fail count, the
 # failing files, the total wall time, and the maximum per-instance wall time with
@@ -12,8 +16,8 @@
 # neither GNU `timeout`/`date +%N` nor a bash with $EPOCHREALTIME (bash 3.2).
 set -euo pipefail
 
-if [ "$#" -ne 2 ]; then
-    echo "usage: $0 <dir> <sat|unsat>" >&2
+if [ "$#" -lt 2 ]; then
+    echo "usage: $0 <dir> <sat|unsat> [<solver option> ...]" >&2
     exit 2
 fi
 dir="$1"
@@ -22,6 +26,7 @@ case "$2" in
     unsat) expected=20 ;;
     *) echo "expected must be 'sat' or 'unsat', got '$2'" >&2; exit 2 ;;
 esac
+opts=("${@:3}")
 if [ ! -d "$dir" ]; then
     echo "not a directory: $dir" >&2
     exit 2
@@ -54,7 +59,7 @@ max_time=0
 slowest=""
 total_time=0
 while IFS= read -r -d '' f; do
-    read -r code secs < <(timed_run "$BIN" "$f")
+    read -r code secs < <(timed_run "$BIN" ${opts[@]+"${opts[@]}"} "$f")
     total_time=$(perl -e 'printf "%.6f", $ARGV[0] + $ARGV[1]' "$total_time" "$secs")
     if perl -e 'exit !($ARGV[0] > $ARGV[1])' "$secs" "$max_time"; then
         max_time="$secs"

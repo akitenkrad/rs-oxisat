@@ -25,13 +25,27 @@
 //! reused learnt-clause buffer, and three bounds-check-free accesses in
 //! `propagate` (`ClauseAllocator::lits_mut_unchecked`, `put_watcher`, `var_value`).
 //!
+//! Phase 8 makes the decision heuristic, the restart policy and the learnt-clause
+//! reduction policy replaceable: [`Solver`] takes them as type parameters
+//! `Solver<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>`, with
+//! MiniSat's VSIDS ([`Vsids`]), Luby restarts ([`Luby`]) and activity-based
+//! reduction ([`ActivityReduction`]) as defaults, so `Solver` alone is the MiniSat
+//! 2.2 solver. Alternatives: [`Vmtf`](crate::branch::Vmtf),
+//! [`Glucose`](crate::restart::Glucose) restarts and
+//! [`LbdReduction`](crate::reduction::LbdReduction)
+//! (see [`crate::branch`], [`crate::restart`], [`crate::reduction`]). The
+//! components are statically dispatched; the default solver searches exactly as
+//! before.
+//!
 //! Setting the environment variable `RS_MINISAT_TRACE=1` when a solver is created
 //! makes it print every decision, conflict and learnt clause to stderr (see
 //! [`Solver::with_options`]).
 
+use crate::branch::{BranchHeuristic, PickContext, Vsids};
 use crate::clause::{CRef, ClauseAllocator};
-use crate::heap::Heap;
 use crate::proof::ProofSink;
+use crate::reduction::{ActivityReduction, ReductionPolicy};
+use crate::restart::{Luby, RestartPolicy};
 use crate::sort::sort_by_lt;
 use crate::types::{LBool, Lit, Var};
 
@@ -151,6 +165,27 @@ pub struct SolverOptions {
     pub garbage_frac: f64,
     /// Remove satisfied problem clauses in `simplify` (default true).
     pub remove_satisfied: bool,
+
+    // Phase 8: constants of the non-default components. The default components
+    // ([`Vsids`], [`Luby`], [`ActivityReduction`]) do not read them.
+    /// [`Glucose`](crate::restart::Glucose) restarts: restart when the mean of the recent LBDs times `K`
+    /// exceeds the mean of all LBDs (`-glucose-k`, default 0.8).
+    pub glucose_k: f64,
+    /// [`Glucose`](crate::restart::Glucose) restarts: block a restart when the trail is longer than `R`
+    /// times the mean of the recent trail lengths (`-glucose-r`, default 1.4).
+    pub glucose_r: f64,
+    /// [`Glucose`](crate::restart::Glucose) restarts: number of recent LBDs averaged (default 50).
+    pub glucose_lbd_queue: usize,
+    /// [`Glucose`](crate::restart::Glucose) restarts: number of recent trail lengths averaged (default 5000).
+    pub glucose_trail_queue: usize,
+    /// [`Glucose`](crate::restart::Glucose) restarts: blocking applies after more than this many conflicts
+    /// (default 10000).
+    pub glucose_blocking_min: u64,
+    /// [`LbdReduction`](crate::reduction::LbdReduction): conflicts before the first reduction (`-reduce-first`, default 2000).
+    pub reduce_first: u64,
+    /// [`LbdReduction`](crate::reduction::LbdReduction): growth of the interval between reductions, in conflicts
+    /// (`-reduce-inc`, default 300).
+    pub reduce_inc: u64,
 }
 
 impl Default for SolverOptions {
@@ -173,6 +208,13 @@ impl Default for SolverOptions {
             learntsize_adjust_inc: 1.5,
             garbage_frac: 0.20,
             remove_satisfied: true,
+            glucose_k: 0.8,
+            glucose_r: 1.4,
+            glucose_lbd_queue: 50,
+            glucose_trail_queue: 5000,
+            glucose_blocking_min: 10000,
+            reduce_first: 2000,
+            reduce_inc: 300,
         }
     }
 }
@@ -276,8 +318,27 @@ impl std::fmt::Debug for ProofSlot {
 /// them while keeping the order of the rest. All dirty lists are cleaned at the
 /// start of every `propagate` (MiniSat 2.2's `watches.cleanAll()`) and before
 /// garbage collection, so neither ever meets a watcher of a deleted clause.
+///
+/// # Components (phase 8)
+///
+/// The type parameters choose the decision heuristic `B`, the restart policy `R`
+/// and the learnt-clause reduction policy `D`. The defaults make `Solver` (with no
+/// parameters) the MiniSat 2.2 solver, built with [`Solver::new`] or
+/// [`Solver::with_options`]; any other combination is built with
+/// [`Solver::with_components`]:
+///
+/// ```
+/// use minisat_rs::{Glucose, LbdReduction, Solver, SolverOptions, Vsids};
+/// let mut s = Solver::<Vsids, Glucose, LbdReduction>::with_components(SolverOptions::default());
+/// let x = s.new_var();
+/// assert!(s.add_clause(&[x.pos_lit()]));
+/// assert_eq!(s.solve(), minisat_rs::SolveResult::Sat);
+/// ```
+///
+/// The component calls are statically dispatched (no `dyn`), so each combination is
+/// compiled on its own.
 #[derive(Clone, Debug)]
-pub struct Solver {
+pub struct Solver<B: BranchHeuristic = Vsids, R: RestartPolicy = Luby, D: ReductionPolicy = ActivityReduction> {
     opts: SolverOptions,
     /// `false` once the clause set is known to be UNSAT.
     ok: bool,
@@ -330,16 +391,15 @@ pub struct Solver {
     /// Head of the propagation queue: `trail[qhead..]` are not yet propagated.
     qhead: usize,
 
+    // Components.
+    /// The decision heuristic (VSIDS by default: activities and the order heap).
+    branch: B,
+    /// The restart policy.
+    restart: R,
+    /// The learnt-clause reduction policy (with the clause activities).
+    reduction: D,
+
     // Heuristics.
-    /// VSIDS activity of each variable.
-    activity: Vec<f64>,
-    /// Amount to bump a variable's activity with.
-    var_inc: f64,
-    /// Amount to bump a learnt clause's activity with. An `f64`, as in MiniSat,
-    /// although the stored clause activity is an `f32`.
-    cla_inc: f64,
-    /// Unassigned decision variables ordered by activity (MiniSat's `order_heap`).
-    order_heap: Heap,
     /// Preferred sign of each variable when branching (`true` = negative literal).
     /// Starts `true` (MiniSat's default); phase saving updates it in `cancel_until`.
     polarity: Vec<bool>,
@@ -351,10 +411,6 @@ pub struct Solver {
     simp_db_assigns: i64,
     /// Remaining propagations before `simplify` does work again.
     simp_db_props: i64,
-    /// Limit on the number of learnt clauses before `reduce_db`.
-    max_learnts: f64,
-    learntsize_adjust_confl: f64,
-    learntsize_adjust_cnt: i32,
 
     /// The state of MiniSat's random generator ([`drand`]), seeded from
     /// `SolverOptions::random_seed`.
@@ -370,6 +426,10 @@ pub struct Solver {
     /// The buffer `analyze` builds the learnt clause in; `search` hands it back after
     /// each conflict, so that no conflict allocates (MiniSat's `learnt_clause`).
     learnt_buf: Vec<Lit>,
+    /// LBD computation (only used when a component needs LBDs): `lbd_stamp[level]
+    /// == lbd_counter` marks the levels already counted (Glucose's `permDiff`).
+    lbd_stamp: Vec<u64>,
+    lbd_counter: u64,
 
     /// Print decisions, conflicts and learnt clauses to stderr (`RS_MINISAT_TRACE=1`).
     trace: bool,
@@ -380,9 +440,9 @@ pub struct Solver {
     proof_empty_written: bool,
 }
 
-impl Default for Solver {
+impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Default for Solver<B, R, D> {
     fn default() -> Self {
-        Self::new()
+        Self::with_components(SolverOptions::default())
     }
 }
 
@@ -414,29 +474,39 @@ unsafe fn put_watcher(ws: &mut [Watcher], j: usize, w: Watcher) {
     unsafe { *ws.get_unchecked_mut(j) = w };
 }
 
-/// MiniSat's `varBumpActivity(v, var_inc)`, on the fields it touches, so that it
-/// can be called while a clause in the arena is borrowed.
+/// The LBD of `lits` (the number of distinct decision levels among them), as
+/// Glucose's `computeLBD`: level 0 counts as a level too.
 #[inline]
-fn var_bump_activity(activity: &mut [f64], var_inc: &mut f64, order_heap: &mut Heap, v: Var) {
-    let a = &mut activity[v.index()];
-    *a += *var_inc;
-    if *a > 1e100 {
-        // Rescale.
-        for x in activity.iter_mut() {
-            *x *= 1e-100;
+fn compute_lbd(stamp: &mut [u64], counter: &mut u64, level: &[u32], lits: &[Lit]) -> u32 {
+    *counter += 1;
+    let mut n = 0;
+    for l in lits {
+        let lv = level[l.var().index()] as usize;
+        if stamp[lv] != *counter {
+            stamp[lv] = *counter;
+            n += 1;
         }
-        *var_inc *= 1e-100;
     }
-    // Update `order_heap` with respect to the new activity.
-    if order_heap.in_heap(v) {
-        order_heap.decrease(activity, v);
-    }
+    n
 }
 
+/// The MiniSat 2.2 solver: [`Solver`] with its default components.
 impl Solver {
+    /// A MiniSat 2.2 solver with the default options.
     pub fn new() -> Solver {
         Solver::with_options(SolverOptions::default())
     }
+
+    /// A MiniSat 2.2 solver (VSIDS, Luby restarts, activity-based reduction) with
+    /// the given options; see [`Solver::with_components`].
+    pub fn with_options(opts: SolverOptions) -> Solver {
+        Solver::with_components(opts)
+    }
+}
+
+impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
+    /// Whether some component needs the LBD of learnt clauses.
+    const NEEDS_LBD: bool = R::NEEDS_LBD || D::STORES_LBD;
 
     /// A solver with the given options.
     ///
@@ -449,7 +519,11 @@ impl Solver {
     /// - `l <bt_level> <lits...>`: the learnt clause (after minimisation, asserting
     ///   literal first) and the backjump level;
     /// - `r <restarts>`: a restart.
-    pub fn with_options(opts: SolverOptions) -> Solver {
+    ///
+    /// The components are created from `opts` ([`BranchHeuristic::from_options`]
+    /// and its counterparts). For the default components use [`Solver::new`] or
+    /// [`Solver::with_options`], which call this.
+    pub fn with_components(opts: SolverOptions) -> Self {
         let trace = std::env::var_os("RS_MINISAT_TRACE").is_some_and(|v| v == "1");
         Solver {
             opts,
@@ -471,22 +545,20 @@ impl Solver {
             trail: Vec::new(),
             trail_lim: Vec::new(),
             qhead: 0,
-            activity: Vec::new(),
-            var_inc: 1.0,
-            cla_inc: 1.0,
-            order_heap: Heap::new(),
+            branch: B::from_options(&opts),
+            restart: R::from_options(&opts),
+            reduction: D::from_options(&opts),
             polarity: Vec::new(),
             decision: Vec::new(),
             simp_db_assigns: -1,
             simp_db_props: 0,
-            max_learnts: 0.0,
-            learntsize_adjust_confl: 0.0,
-            learntsize_adjust_cnt: 0,
             random_seed: opts.random_seed,
             seen: Vec::new(),
             analyze_stack: Vec::new(),
             analyze_toclear: Vec::new(),
             learnt_buf: Vec::new(),
+            lbd_stamp: if Self::NEEDS_LBD { vec![0] } else { Vec::new() },
+            lbd_counter: 0,
             trace,
             proof: ProofSlot(None),
             proof_empty_written: false,
@@ -496,6 +568,21 @@ impl Solver {
     /// The options this solver was created with.
     pub fn options(&self) -> &SolverOptions {
         &self.opts
+    }
+
+    /// The decision heuristic.
+    pub fn branch_heuristic(&self) -> &B {
+        &self.branch
+    }
+
+    /// The restart policy.
+    pub fn restart_policy(&self) -> &R {
+        &self.restart
+    }
+
+    /// The learnt-clause reduction policy.
+    pub fn reduction_policy(&self) -> &D {
+        &self.reduction
     }
 
     /// Sends the DRAT proof of this solver's work to `sink` (see [`crate::proof`]),
@@ -540,8 +627,9 @@ impl Solver {
     }
 
     /// Creates a fresh variable (MiniSat's `newVar()` with the default sign and
-    /// `dvar = true`): activity 0 (or `drand(seed) * 0.00001` with
-    /// `rnd_init_act`), polarity `true`, inserted into the order heap.
+    /// `dvar = true`): polarity `true`, a decision variable, announced to the
+    /// decision heuristic (with VSIDS: activity 0, or `drand(seed) * 0.00001` with
+    /// `rnd_init_act`, and inserted into the order heap).
     pub fn new_var(&mut self) -> Var {
         let v = Var(u32::try_from(self.assigns.len()).expect("too many variables"));
         assert!(v.0 < u32::MAX / 2, "too many variables");
@@ -552,16 +640,14 @@ impl Solver {
         self.assigns.push(LBool::Undef);
         self.level.push(0);
         self.reason.push(CRef::UNDEF);
-        let act = if self.opts.rnd_init_act {
-            drand(&mut self.random_seed) * 0.00001
-        } else {
-            0.0
-        };
-        self.activity.push(act);
         self.seen.push(false);
         self.polarity.push(true);
         self.decision.push(true);
-        self.insert_var_order(v);
+        if Self::NEEDS_LBD {
+            // Levels go up to the number of variables.
+            self.lbd_stamp.push(0);
+        }
+        self.branch.new_var(v, true, &mut self.random_seed);
         v
     }
 
@@ -669,24 +755,14 @@ impl Solver {
             return SolveResult::Unsat;
         }
 
-        self.max_learnts = self.num_clauses() as f64 * self.opts.learntsize_factor;
-        self.learntsize_adjust_confl = self.opts.learntsize_adjust_start_confl as f64;
-        self.learntsize_adjust_cnt = self.learntsize_adjust_confl as i32;
-
-        let mut curr_restarts: i32 = 0;
+        self.reduction.solve_start(self.num_clauses());
+        self.restart.solve_start();
         let status = loop {
-            let rest_base = if self.opts.luby_restart {
-                luby(self.opts.restart_inc, curr_restarts)
-            } else {
-                self.opts.restart_inc.powf(curr_restarts as f64)
-            };
-            // C++ converts the `double` argument to `int` implicitly; Rust's `as`
-            // saturates instead of being undefined on overflow.
-            let status = self.search((rest_base * self.opts.restart_first as f64) as i32);
-            curr_restarts += 1;
-            match status {
+            self.restart.search_start();
+            match self.search() {
                 Some(s) => break s,
                 None => {
+                    self.restart.on_restart();
                     self.stats.restarts += 1;
                     if self.trace {
                         eprintln!("r {}", self.stats.restarts);
@@ -801,41 +877,6 @@ impl Solver {
         self.level[v] = self.decision_level() as u32;
         self.reason[v] = from.unwrap_or(CRef::UNDEF);
         self.trail.push(p);
-    }
-
-    /// MiniSat's `insertVarOrder`.
-    #[inline]
-    fn insert_var_order(&mut self, v: Var) {
-        if !self.order_heap.in_heap(v) && self.decision[v.index()] {
-            self.order_heap.insert(&self.activity, v);
-        }
-    }
-
-    /// MiniSat's `varDecayActivity`.
-    #[inline]
-    fn var_decay_activity(&mut self) {
-        self.var_inc *= 1.0 / self.opts.var_decay;
-    }
-
-    /// MiniSat's `claBumpActivity`. The stored activity is an `f32`, `cla_inc` an
-    /// `f64`; as in C++, `float += double` is computed in `double` and rounded.
-    fn cla_bump_activity(&mut self, cr: CRef) {
-        let a = (self.ca.activity(cr) as f64 + self.cla_inc) as f32;
-        self.ca.set_activity(cr, a);
-        if a as f64 > 1e20 {
-            // Rescale.
-            for &l in &self.learnts {
-                let scaled = (self.ca.activity(l) as f64 * 1e-20) as f32;
-                self.ca.set_activity(l, scaled);
-            }
-            self.cla_inc *= 1e-20;
-        }
-    }
-
-    /// MiniSat's `claDecayActivity`.
-    #[inline]
-    fn cla_decay_activity(&mut self) {
-        self.cla_inc *= 1.0 / self.opts.clause_decay;
     }
 
     /// MiniSat's `attachClause`; see the watch-list convention on [`Solver`].
@@ -957,17 +998,14 @@ impl Solver {
         }
     }
 
-    /// MiniSat's `rebuildOrderHeap`.
+    /// MiniSat's `rebuildOrderHeap`, delegated to the decision heuristic.
     fn rebuild_order_heap(&mut self) {
-        let vs: Vec<Var> = (0..self.num_vars() as u32)
-            .map(Var)
-            .filter(|&v| self.decision[v.index()] && self.assigns[v.index()].is_undef())
-            .collect();
-        self.order_heap.build(&self.activity, &vs);
+        self.branch.rebuild(&self.assigns, &self.decision);
     }
 
     /// Undoes every assignment above decision level `level` and puts the
-    /// unassigned variables back into the order heap, walking the trail from the
+    /// unassigned variables back to the decision heuristic (VSIDS: into the order
+    /// heap), walking the trail from the
     /// end as MiniSat's `cancelUntil` does. Watch lists are left as they are.
     ///
     /// Phase saving, as MiniSat: with `phase_saving == 2` every unassigned
@@ -989,7 +1027,7 @@ impl Solver {
             if phase_saving > 1 || (phase_saving == 1 && c > last_lim) {
                 self.polarity[x.index()] = p.sign();
             }
-            self.insert_var_order(x);
+            self.branch.unassign(x, &self.decision);
         }
         self.qhead = lim;
         self.trail.truncate(lim);
@@ -1006,27 +1044,18 @@ impl Solver {
     /// (whatever `random_var_freq` is), one more inside [`irand`] when the random
     /// pick is tried, and one for the polarity with `rnd_pol` when a variable is
     /// returned.
+    ///
+    /// The variable is chosen by the decision heuristic ([`BranchHeuristic::pick`]);
+    /// the above describes [`Vsids`].
     fn pick_branch_lit(&mut self) -> Option<Lit> {
-        let mut next: Option<Var> = None;
-
-        // Random decision.
-        if drand(&mut self.random_seed) < self.opts.random_var_freq && !self.order_heap.is_empty() {
-            let i = irand(&mut self.random_seed, self.order_heap.len() as i32);
-            let v = self.order_heap.get(i as usize);
-            next = Some(v);
-            if self.assigns[v.index()].is_undef() && self.decision[v.index()] {
-                self.stats.rnd_decisions += 1;
-            }
-        }
-
-        // Activity based decision.
-        while next.is_none_or(|v| !self.assigns[v.index()].is_undef() || !self.decision[v.index()]) {
-            if self.order_heap.is_empty() {
-                return None;
-            }
-            next = Some(self.order_heap.remove_min(&self.activity));
-        }
-        let v = next.expect("loop exits with a variable");
+        let v = self.branch.pick(PickContext {
+            assigns: &self.assigns,
+            decision: &self.decision,
+            seed: &mut self.random_seed,
+            random_var_freq: self.opts.random_var_freq,
+            rnd_decisions: &mut self.stats.rnd_decisions,
+        })?;
+        debug_assert!(self.assigns[v.index()].is_undef() && self.decision[v.index()]);
         let sign = if self.opts.rnd_pol {
             drand(&mut self.random_seed) < 0.5
         } else {
@@ -1171,9 +1200,12 @@ impl Solver {
     /// unassigned on a later backjump). A unit clause backjumps to level 0.
     ///
     /// As MiniSat: every learnt clause met (the conflict clause and the reasons) is
-    /// bumped with `cla_bump_activity` before its literals are scanned, and every
-    /// variable newly marked `seen` (above level 0) is bumped with
-    /// `var_bump_activity` before being classified. Minimisation does not bump.
+    /// reported to the reduction policy (MiniSat's `claBumpActivity`) before its
+    /// literals are scanned, and every variable newly marked `seen` (above level 0)
+    /// is bumped in the decision heuristic (MiniSat's `varBumpActivity`) before
+    /// being classified. Minimisation does not bump. With an LBD-storing reduction
+    /// policy, the LBD of each learnt clause met (if above 2) is recomputed and
+    /// lowered if it shrank.
     ///
     /// Minimisation (`ccmin_mode`), on `learnt[1..]`:
     /// - 2 (deep): a literal is dropped if [`Solver::lit_redundant`] shows it is
@@ -1202,7 +1234,17 @@ impl Solver {
         loop {
             let cr = confl.expect("analyze: a literal at the current level other than the UIP has no reason");
             if self.ca.learnt(cr) {
-                self.cla_bump_activity(cr);
+                self.reduction.on_clause_used(&mut self.ca, &self.learnts, cr);
+                if D::STORES_LBD {
+                    // Glucose: recompute the LBD of a used learnt clause; keep it if smaller.
+                    let old = self.ca.lbd(cr);
+                    if old > 2 {
+                        let lbd = compute_lbd(&mut self.lbd_stamp, &mut self.lbd_counter, &self.level, self.ca.lits(cr));
+                        if lbd < old {
+                            self.ca.set_lbd(cr, lbd);
+                        }
+                    }
+                }
             }
             let c = self.ca.lits(cr);
             debug_assert!(p.is_none_or(|p| c[0] == p), "reason clause must have its implied literal at c[0]");
@@ -1210,7 +1252,7 @@ impl Solver {
             for &q in &c[start..] {
                 let v = q.var().index();
                 if !self.seen[v] && self.level[v] > 0 {
-                    var_bump_activity(&mut self.activity, &mut self.var_inc, &mut self.order_heap, q.var());
+                    self.branch.bump(q.var());
                     self.seen[v] = true;
                     if self.level[v] as usize >= current {
                         path_c += 1;
@@ -1362,28 +1404,26 @@ impl Solver {
         true
     }
 
-    /// MiniSat's `reduceDB`: sorts the learnt clauses with `reduceDB_lt` (binary
-    /// clauses last, the rest by increasing activity) and removes, among the
-    /// clauses that are neither binary nor locked, those in the first half and
-    /// those whose activity is below `cla_inc / learnts.len()`.
+    /// MiniSat's `reduceDB`, with the order and the choice made by the reduction
+    /// policy (see [`crate::reduction`]). With [`ActivityReduction`]: sorts the
+    /// learnt clauses with `reduceDB_lt` (binary clauses last, the rest by
+    /// increasing activity) and removes, among the clauses that are neither binary
+    /// nor locked, those in the first half and those whose activity is below
+    /// `cla_inc / learnts.len()`.
     fn reduce_db(&mut self) {
-        let extra_lim = self.cla_inc / self.learnts.len() as f64; // Remove any clause below this activity
+        self.reduction.begin_reduce(self.learnts.len(), self.stats.conflicts);
 
         let mut learnts = std::mem::take(&mut self.learnts);
         {
-            let ca = &self.ca;
-            // reduceDB_lt: x < y iff x.size() > 2 && (y.size() == 2 || x.activity() < y.activity())
-            sort_by_lt(&mut learnts, &mut |x: CRef, y: CRef| {
-                ca.size(x) > 2 && (ca.size(y) == 2 || ca.activity(x) < ca.activity(y))
-            });
+            let (ca, reduction) = (&self.ca, &self.reduction);
+            sort_by_lt(&mut learnts, &mut |x: CRef, y: CRef| reduction.lt(ca, x, y));
         }
-        // Don't delete binary or locked clauses. From the rest, delete clauses from the
-        // first half and clauses with activity smaller than `extra_lim`.
+        // Don't delete locked clauses; the policy decides on the rest.
         let n = learnts.len();
         let mut j = 0;
         for i in 0..n {
             let cr = learnts[i];
-            if self.ca.size(cr) > 2 && !self.locked(cr) && (i < n / 2 || (self.ca.activity(cr) as f64) < extra_lim) {
+            if self.reduction.removable(&self.ca, cr, i, n) && !self.locked(cr) {
                 self.remove_clause(cr);
                 self.stats.removed_learnts += 1;
             } else {
@@ -1476,7 +1516,8 @@ impl Solver {
             assert!(c.len() >= 2);
             expected.push(((!c[0]).index(), cr));
             expected.push(((!c[1]).index(), cr));
-            words += 1 + c.len() + learnt as usize;
+            words += self.ca.words(cr);
+            assert_eq!(self.ca.has_lbd(cr), learnt && D::STORES_LBD, "clause {cr:?}: LBD word");
             if learnt {
                 learnt_lits += c.len() as u64;
             } else {
@@ -1511,24 +1552,31 @@ impl Solver {
     }
 
     /// MiniSat 2.2's `Solver::search(nof_conflicts)`: CDCL until a model is found
-    /// (`Some(Sat)`), the clause set is refuted (`Some(Unsat)`), or `nof_conflicts`
-    /// conflicts have happened in this call (`None`: restart; a negative budget
-    /// means no limit). Fills `model` on SAT; on a restart returns at level 0.
-    fn search(&mut self, nof_conflicts: i32) -> Option<SolveResult> {
+    /// (`Some(Sat)`), the clause set is refuted (`Some(Unsat)`), or the restart
+    /// policy asks for a restart (`None`; with [`Luby`], when `nof_conflicts`
+    /// conflicts have happened in this call). Fills `model` on SAT; on a restart
+    /// returns at level 0.
+    fn search(&mut self) -> Option<SolveResult> {
         debug_assert!(self.ok);
-        let mut conflict_c: i32 = 0;
         loop {
             if let Some(confl) = self.propagate() {
                 // CONFLICT
                 self.stats.conflicts += 1;
-                conflict_c = conflict_c.saturating_add(1);
                 if self.trace {
                     eprintln!("c {} {}", self.stats.conflicts, self.decision_level());
                 }
                 if self.decision_level() == 0 {
                     return Some(SolveResult::Unsat);
                 }
+                let trail_len = self.trail.len();
                 let (learnt, bt_level) = self.analyze(confl);
+                // The LBD, while the levels of the learnt literals are still those
+                // of the conflict.
+                let lbd = if Self::NEEDS_LBD {
+                    compute_lbd(&mut self.lbd_stamp, &mut self.lbd_counter, &self.level, &learnt)
+                } else {
+                    0
+                };
                 if self.trace {
                     let lits: Vec<String> = learnt.iter().map(|l| l.to_dimacs().to_string()).collect();
                     eprintln!("l {bt_level} {}", lits.join(" "));
@@ -1543,27 +1591,26 @@ impl Solver {
                     self.learnt_units.push(learnt[0]);
                     self.unchecked_enqueue(learnt[0], None);
                 } else {
-                    let cr = self.ca.alloc(&learnt, true);
+                    let cr = if D::STORES_LBD {
+                        self.ca.alloc_with_lbd(&learnt, lbd)
+                    } else {
+                        self.ca.alloc(&learnt, true)
+                    };
                     self.learnts.push(cr);
                     self.attach_clause(cr);
-                    self.cla_bump_activity(cr);
+                    self.reduction.on_learnt(&mut self.ca, &self.learnts, cr);
                     self.unchecked_enqueue(learnt[0], Some(cr));
                 }
                 self.learnt_buf = learnt;
 
-                self.var_decay_activity();
-                self.cla_decay_activity();
-
-                self.learntsize_adjust_cnt -= 1;
-                if self.learntsize_adjust_cnt == 0 {
-                    self.learntsize_adjust_confl *= self.opts.learntsize_adjust_inc;
-                    self.learntsize_adjust_cnt = self.learntsize_adjust_confl as i32;
-                    self.max_learnts *= self.opts.learntsize_inc;
-                }
+                // MiniSat: varDecayActivity, claDecayActivity, then the learnt-limit adjustment.
+                self.branch.conflict_done(&self.assigns);
+                self.reduction.conflict_done();
+                self.restart.on_conflict(lbd, trail_len, self.stats.conflicts);
             } else {
                 // NO CONFLICT
-                if nof_conflicts >= 0 && conflict_c >= nof_conflicts {
-                    // Reached the bound on the number of conflicts.
+                if self.restart.should_restart() {
+                    // The restart policy asks for a restart (Luby: the conflict budget is used up).
                     self.cancel_until(0);
                     return None;
                 }
@@ -1573,7 +1620,7 @@ impl Solver {
                     return Some(SolveResult::Unsat);
                 }
 
-                if self.learnts.len() as f64 - self.n_assigns() as f64 >= self.max_learnts {
+                if self.reduction.should_reduce(self.learnts.len(), self.n_assigns(), self.stats.conflicts) {
                     // Reduce the set of learnt clauses.
                     self.reduce_db();
                 }
@@ -1846,16 +1893,16 @@ mod tests {
         // Equal activity: the heap gives variable 0 first, negative literal.
         assert_eq!(s.pick_branch_lit(), Some(l(-1)));
         s.cancel_until(0);
-        var_bump_activity(&mut s.activity, &mut s.var_inc, &mut s.order_heap, Var(2));
+        s.branch.bump(Var(2));
         assert_eq!(s.pick_branch_lit(), Some(l(-3)), "the bumped variable is picked first");
         // Decay makes the next bump larger.
-        s.var_decay_activity();
-        assert!((s.var_inc - 1.0 / 0.95).abs() < 1e-12);
+        s.branch.conflict_done(&[]);
+        assert!((s.branch.var_inc - 1.0 / 0.95).abs() < 1e-12);
         // Rescaling keeps the order and scales var_inc.
-        s.activity[1] = 2e100; // (1e100 + 1 == 1e100 in f64, which would not exceed the limit)
-        var_bump_activity(&mut s.activity, &mut s.var_inc, &mut s.order_heap, Var(1));
-        assert!(s.activity[1] > 1.9 && s.activity[1] < 2.1);
-        assert!(s.var_inc < 1e-90);
+        s.branch.activity[1] = 2e100; // (1e100 + 1 == 1e100 in f64, which would not exceed the limit)
+        s.branch.bump(Var(1));
+        assert!(s.branch.activity[1] > 1.9 && s.branch.activity[1] < 2.1);
+        assert!(s.branch.var_inc < 1e-90);
     }
 
     /// Hand-built learnt clauses; sets each activity.
@@ -1925,7 +1972,7 @@ mod tests {
         for &cr in &s.learnts.clone() {
             s.ca.set_activity(cr, 0.0);
         }
-        s.cla_inc = 1e6; // extra_lim far above every activity
+        s.reduction.cla.inc = 1e6; // extra_lim far above every activity
         s.reduce_db();
         assert_eq!(learnt_set(&s), vec![vec![1, 2], vec![3, 4, 5]]);
         assert_eq!(s.stats().removed_learnts, 3);
@@ -2150,6 +2197,55 @@ mod tests {
         }
     }
 
+    /// The LBD of a learnt clause is the number of distinct levels in it, stored
+    /// in the arena by an LBD-storing reduction policy, and only lowered later.
+    #[test]
+    fn lbd_is_computed_stored_and_lowered() {
+        use crate::reduction::LbdReduction;
+        // The first-UIP example of `analyze_finds_first_uip...`: (¬x3 ∨ x1), levels 2 and 1.
+        let mut s = Solver::<Vsids, Luby, LbdReduction>::with_components(SolverOptions::default());
+        for _ in 0..6 {
+            s.new_var();
+        }
+        assert!(s.add_clause(&[l(1), l(2), l(3)]));
+        assert!(s.add_clause(&[l(-3), l(4)]));
+        assert!(s.add_clause(&[l(-3), l(5)]));
+        assert!(s.add_clause(&[l(-4), l(-5), l(1)]));
+        s.new_decision_level();
+        s.unchecked_enqueue(l(-1), None);
+        assert_eq!(s.propagate(), None);
+        s.new_decision_level();
+        s.unchecked_enqueue(l(-2), None);
+        let confl = s.propagate().expect("conflict");
+        let (learnt, _) = s.analyze(confl);
+        assert_eq!(compute_lbd(&mut s.lbd_stamp, &mut s.lbd_counter, &s.level, &learnt), 2);
+        assert_eq!(compute_lbd(&mut s.lbd_stamp, &mut s.lbd_counter, &s.level, &[l(1), l(-1), l(4)]), 2);
+
+        // After a real search every stored learnt clause has 1 <= LBD <= size.
+        let p = |i: i32, h: i32| i * 3 + h + 1; // 4 pigeons, 3 holes
+        let mut s = Solver::<Vsids, Luby, LbdReduction>::with_components(SolverOptions::default());
+        for _ in 0..12 {
+            s.new_var();
+        }
+        for i in 0..4 {
+            assert!(s.add_clause(&[l(p(i, 0)), l(p(i, 1)), l(p(i, 2))]));
+        }
+        for h in 0..3 {
+            for i in 0..4 {
+                for k in i + 1..4 {
+                    assert!(s.add_clause(&[l(-p(i, h)), l(-p(k, h))]));
+                }
+            }
+        }
+        assert_eq!(s.solve(), SolveResult::Unsat);
+        assert!(s.stats().learnts > 0);
+        for &cr in &s.learnts {
+            assert!(s.ca.has_lbd(cr));
+            assert!((1..=s.ca.size(cr) as u32).contains(&s.ca.lbd(cr)));
+        }
+        s.check_invariants();
+    }
+
     #[test]
     fn rnd_init_act_draws_from_the_seed() {
         let mut s = Solver::with_options(SolverOptions {
@@ -2158,8 +2254,8 @@ mod tests {
         });
         s.new_var();
         s.new_var();
-        assert_eq!(s.activity[0], 0.38433611597136413 * 0.00001);
-        assert_eq!(s.activity[1], 0.7966325379892404 * 0.00001);
+        assert_eq!(s.branch.activity[0], 0.38433611597136413 * 0.00001);
+        assert_eq!(s.branch.activity[1], 0.7966325379892404 * 0.00001);
         assert_eq!(s.pick_branch_lit().map(|l| l.var()), Some(Var(1)), "the higher random activity first");
     }
 }

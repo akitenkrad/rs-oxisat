@@ -6,6 +6,12 @@
 //! `-var-decay`, `-cla-decay`, `-rnd-freq`, `-rnd-seed`, `-ccmin-mode`,
 //! `-phase-saving`, `-rnd-init`, `-luby`, `-rfirst`, `-rinc`, `-gc-frac`.
 //!
+//! Phase 8 adds the component choice in the same syntax: `-branch=vsids|vmtf`,
+//! `-restart=luby|glucose`, `-reduce=activity|lbd` (defaults: vsids, luby,
+//! activity, i.e. MiniSat 2.2), plus the constants `-glucose-k`, `-glucose-r`,
+//! `-reduce-first` and `-reduce-inc`. Each of the eight combinations is a separate
+//! monomorphised `Solver<B, R, D>`, chosen by a `match` in `run`.
+//!
 //! A DRAT proof is written with `--proof <path>` (or `--proof=<path>`), in the
 //! format given by `--proof-format text|binary` (default `text`). These two
 //! options use a double dash, so they cannot clash with MiniSat's single-dash
@@ -21,7 +27,10 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use minisat_rs::dimacs::{self, Cnf};
-use minisat_rs::{DratFormat, DratWriter, LBool, SolveResult, Solver, SolverOptions, check_model};
+use minisat_rs::{
+    ActivityReduction, BranchHeuristic, DratFormat, DratWriter, Glucose, LBool, LbdReduction, Luby, ReductionPolicy, RestartPolicy, SolveResult,
+    Solver, SolverOptions, Vmtf, Vsids, check_model,
+};
 
 const LINE_WIDTH: usize = 80;
 
@@ -45,7 +54,66 @@ Options (MiniSat 2.2 core syntax and defaults):
   -gc-frac=<double> (0, inf)   wasted fraction that triggers GC (default: 0.2)
   -rfirst=<int32> [1, imax]    base restart interval (default: 100)
   -ccmin-mode=<int32> [0, 2]   conflict clause minimisation (default: 2)
-  -phase-saving=<int32> [0, 2] phase saving level (default: 2)";
+  -phase-saving=<int32> [0, 2] phase saving level (default: 2)
+
+Components (phase 8; defaults are MiniSat 2.2's):
+  -branch=vsids|vmtf           decision heuristic (default: vsids)
+  -restart=luby|glucose        restart policy (default: luby)
+  -reduce=activity|lbd         learnt-clause reduction (default: activity)
+  -glucose-k=<double> (0, inf) glucose restart factor K (default: 0.8)
+  -glucose-r=<double> (0, inf) glucose blocking factor R (default: 1.4)
+  -reduce-first=<int32> [1, imax] lbd: conflicts before the first reduction (default: 2000)
+  -reduce-inc=<int32> [0, imax]   lbd: interval growth in conflicts (default: 300)";
+
+/// The decision heuristic chosen with `-branch`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Branch {
+    #[default]
+    Vsids,
+    Vmtf,
+}
+
+/// The restart policy chosen with `-restart`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Restart {
+    #[default]
+    Luby,
+    Glucose,
+}
+
+/// The reduction policy chosen with `-reduce`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Reduce {
+    #[default]
+    Activity,
+    Lbd,
+}
+
+/// The component choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Components {
+    branch: Branch,
+    restart: Restart,
+    reduce: Reduce,
+}
+
+impl Components {
+    fn names(&self) -> String {
+        let b = match self.branch {
+            Branch::Vsids => "vsids",
+            Branch::Vmtf => "vmtf",
+        };
+        let r = match self.restart {
+            Restart::Luby => "luby",
+            Restart::Glucose => "glucose",
+        };
+        let d = match self.reduce {
+            Reduce::Activity => "activity",
+            Reduce::Lbd => "lbd",
+        };
+        format!("{b} {r} {d}")
+    }
+}
 
 /// The proof options: the path and the format.
 #[derive(Debug, Default, PartialEq)]
@@ -94,8 +162,9 @@ fn parse_proof_options(args: &[String]) -> Result<(ProofOptions, Vec<String>), S
 }
 
 /// Parses MiniSat-style options; returns the options and the remaining arguments.
-fn parse_options(args: &[String]) -> Result<(SolverOptions, Vec<String>), String> {
+fn parse_options(args: &[String]) -> Result<(SolverOptions, Components, Vec<String>), String> {
     let mut o = SolverOptions::default();
+    let mut comp = Components::default();
     let mut rest = Vec::new();
     for a in args {
         let Some(body) = a.strip_prefix('-').filter(|b| !b.is_empty()) else {
@@ -130,6 +199,7 @@ fn parse_options(args: &[String]) -> Result<(SolverOptions, Vec<String>), String
                 Err(format!("value out of range in {a}"))
             }
         };
+        let choice = || value.ok_or_else(|| format!("option -{name} needs a value"));
         let flag = |on: bool| {
             if value.is_some() {
                 Err(format!("option {a} takes no value"))
@@ -151,10 +221,35 @@ fn parse_options(args: &[String]) -> Result<(SolverOptions, Vec<String>), String
             "no-rnd-init" => o.rnd_init_act = flag(false)?,
             "luby" => o.luby_restart = flag(true)?,
             "no-luby" => o.luby_restart = flag(false)?,
+            "branch" => {
+                comp.branch = match choice()? {
+                    "vsids" => Branch::Vsids,
+                    "vmtf" => Branch::Vmtf,
+                    _ => return Err(format!("invalid value in {a} (expected vsids or vmtf)")),
+                }
+            }
+            "restart" => {
+                comp.restart = match choice()? {
+                    "luby" => Restart::Luby,
+                    "glucose" => Restart::Glucose,
+                    _ => return Err(format!("invalid value in {a} (expected luby or glucose)")),
+                }
+            }
+            "reduce" => {
+                comp.reduce = match choice()? {
+                    "activity" => Reduce::Activity,
+                    "lbd" => Reduce::Lbd,
+                    _ => return Err(format!("invalid value in {a} (expected activity or lbd)")),
+                }
+            }
+            "glucose-k" => o.glucose_k = double(0.0, false, f64::INFINITY, false)?,
+            "glucose-r" => o.glucose_r = double(0.0, false, f64::INFINITY, false)?,
+            "reduce-first" => o.reduce_first = int(1, i32::MAX)? as u64,
+            "reduce-inc" => o.reduce_inc = int(0, i32::MAX)? as u64,
             _ => return Err(format!("unknown option {a}")),
         }
     }
-    Ok((o, rest))
+    Ok((o, comp, rest))
 }
 
 fn main() -> ExitCode {
@@ -163,7 +258,7 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let (proof_opts, opts, args) = match parse_proof_options(&args).and_then(|(p, rest)| parse_options(&rest).map(|(o, a)| (p, o, a))) {
+    let (proof_opts, opts, comp, args) = match parse_proof_options(&args).and_then(|(p, rest)| parse_options(&rest).map(|(o, c, a)| (p, o, c, a))) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}\n{USAGE}");
@@ -208,7 +303,14 @@ fn main() -> ExitCode {
 
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    let code = match run(&cnf, &warnings, parse_time.as_secs_f64(), opts, proof, &mut out) {
+    let input = Input {
+        cnf: &cnf,
+        warnings: &warnings,
+        parse_secs: parse_time.as_secs_f64(),
+        opts,
+        comp,
+    };
+    let code = match run(input, proof, &mut out) {
         Ok(code) => code,
         Err(e) => {
             let _ = out.flush();
@@ -223,14 +325,42 @@ fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
-fn run(
-    cnf: &Cnf,
-    warnings: &[dimacs::ParseWarning],
+/// What `run` solves, and how.
+struct Input<'a> {
+    cnf: &'a Cnf,
+    warnings: &'a [dimacs::ParseWarning],
     parse_secs: f64,
     opts: SolverOptions,
+    comp: Components,
+}
+
+/// Picks the monomorphised solver for the component choice.
+fn run(input: Input<'_>, proof: Option<DratWriter<File>>, out: &mut impl Write) -> io::Result<u8> {
+    let c = input.comp;
+    match (c.branch, c.restart, c.reduce) {
+        (Branch::Vsids, Restart::Luby, Reduce::Activity) => run_with::<Vsids, Luby, ActivityReduction>(input, proof, out),
+        (Branch::Vsids, Restart::Luby, Reduce::Lbd) => run_with::<Vsids, Luby, LbdReduction>(input, proof, out),
+        (Branch::Vsids, Restart::Glucose, Reduce::Activity) => run_with::<Vsids, Glucose, ActivityReduction>(input, proof, out),
+        (Branch::Vsids, Restart::Glucose, Reduce::Lbd) => run_with::<Vsids, Glucose, LbdReduction>(input, proof, out),
+        (Branch::Vmtf, Restart::Luby, Reduce::Activity) => run_with::<Vmtf, Luby, ActivityReduction>(input, proof, out),
+        (Branch::Vmtf, Restart::Luby, Reduce::Lbd) => run_with::<Vmtf, Luby, LbdReduction>(input, proof, out),
+        (Branch::Vmtf, Restart::Glucose, Reduce::Activity) => run_with::<Vmtf, Glucose, ActivityReduction>(input, proof, out),
+        (Branch::Vmtf, Restart::Glucose, Reduce::Lbd) => run_with::<Vmtf, Glucose, LbdReduction>(input, proof, out),
+    }
+}
+
+fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
+    input: Input<'_>,
     proof: Option<DratWriter<File>>,
     out: &mut impl Write,
 ) -> io::Result<u8> {
+    let Input {
+        cnf,
+        warnings,
+        parse_secs,
+        opts,
+        comp,
+    } = input;
     for w in warnings {
         writeln!(out, "c warning: {w}")?;
     }
@@ -242,7 +372,7 @@ fn run(
     // on demand, up to the largest index seen so far, before each clause is added
     // (the header's variable count is not used), and every clause is passed to
     // `addClause_` even after the solver became UNSAT.
-    let mut solver = Solver::with_options(opts);
+    let mut solver = Solver::<B, R, D>::with_components(opts);
     if let Some(p) = proof {
         solver.set_proof(Box::new(p));
     }
@@ -266,6 +396,7 @@ fn run(
     drop(solver.take_proof());
 
     let stats = solver.stats();
+    writeln!(out, "c components:   {}", comp.names())?;
     writeln!(out, "c solver vars:  {}", solver.num_vars())?;
     writeln!(out, "c decisions:    {}", stats.decisions)?;
     writeln!(out, "c rnd decisions: {}", stats.rnd_decisions)?;

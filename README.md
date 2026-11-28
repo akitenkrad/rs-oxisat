@@ -18,6 +18,11 @@ competition format: statistics as `c` lines, then `s SATISFIABLE` with `v ... 0`
 lines, or `s UNSATISFIABLE`. Exit codes are 10 (SAT), 20 (UNSAT) and 1 (error).
 Every model is checked against the input before it is printed.
 
+The decision heuristic, the restart policy and the learnt-clause reduction can be
+swapped: `-branch=vsids|vmtf`, `-restart=luby|glucose`, `-reduce=activity|lbd` (the
+defaults are MiniSat 2.2's, and search exactly as the C++ solver). In the library they
+are the type parameters of `Solver<B, R, D>`; see [docs/components.md](docs/components.md).
+
 ## Tests
 
 ```bash
@@ -54,3 +59,4 @@ scripts/check-satlib.sh bench/satlib/uuf50-218 unsat
 4. VSIDS branching with a binary heap, phase saving, and Luby restarts.
 5. Learnt-clause database reduction, conflict-clause minimisation, and top-level simplification.
 6. MiniSat 2.2 fidelity: matching defaults and statistics, assumptions, and benchmarking against the C++ original.
+7. Replaceable components: decision heuristic (VSIDS, VMTF), restarts (Luby, Glucose) and learnt-clause reduction (activity, LBD) as type parameters ([docs/components.md](docs/components.md)).

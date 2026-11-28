@@ -793,3 +793,13 @@ DRAT proofs after phase 7 (`scripts/check-drat.sh`, 8 parallel jobs):
 The proofs have the same total and maximum sizes as in phase 6 (the search, hence the lemma
 sequence, did not change); the uuf250-1065 solve time with 8 parallel jobs went from 326 s
 to 239 s.
+
+## Phase 8: replaceable components
+
+Phase 8 makes the decision heuristic, the restart policy and the learnt-clause reduction
+policy type parameters of `Solver` and adds VMTF, Glucose restarts and LBD-based
+reduction. The trait design, the comparison of all eight combinations on the SATLIB sets
+and the check that the default combination still matches C++ MiniSat 2.2.0 instance by
+instance (and runs within 1 % of phase 7: +0.7 % cycles on the ten-instance uuf250-1065
+subset; Rust / C++ = 1.008 on uf250-1065 and 1.010 on uuf250-1065) are in
+[components.md](components.md).

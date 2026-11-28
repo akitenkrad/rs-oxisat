@@ -2,21 +2,24 @@
 //!
 //! Every clause lives in one flat `Vec<u32>` arena. A clause is a header word
 //! followed by its literals and, for learnt clauses, one extra word holding the
-//! clause activity. It is referred to by a [`CRef`], the offset of its header in
+//! clause activity (and, when the solver tracks LBDs, a second one holding the LBD). It is referred to by a [`CRef`], the offset of its header in
 //! the arena. There is no per-clause heap allocation and no `Rc`/`RefCell`.
 //!
 //! # Header layout
 //!
 //! ```text
 //!  31                               6   5   4   3   2   1   0
-//! +-----------------------------------+---+---+-------+---+---+
-//! |             size (26 bits)        | R | X | mark  | D | L |
-//! +-----------------------------------+---+---+-------+---+---+
+//! +-----------------------------------+---+---+---+---+---+---+
+//! |             size (26 bits)        | R | X | M | B | D | L |
+//! +-----------------------------------+---+---+---+---+---+---+
 //! ```
 //!
 //! - bit 0 `L`: learnt clause.
 //! - bit 1 `D`: deleted. MiniSat uses `mark() == 1` for this; here it has its own bit.
-//! - bits 2–3 `mark`: reserved, as MiniSat's 2-bit `mark` field.
+//! - bit 2 `B`: `has_lbd`. The clause carries a second extra word, after the
+//!   activity, holding its LBD as a `u32` (phase 8; only learnt clauses of a solver
+//!   whose reduction policy stores LBDs, see [`crate::reduction`]).
+//! - bit 3 `mark`: reserved (MiniSat's 2-bit `mark` field, of which `B` took one bit).
 //! - bit 4 `X`: `has_extra`. The clause carries one extra word after its literals.
 //!   As in MiniSat's core solver (`extra_clause_field == false`), exactly the learnt
 //!   clauses have it, and it holds the activity as an `f32` (bit pattern).
@@ -52,7 +55,8 @@ impl CRef {
 
 const LEARNT_BIT: u32 = 1 << 0;
 const DELETED_BIT: u32 = 1 << 1;
-const MARK_BITS: u32 = 0b11 << 2;
+const LBD_BIT: u32 = 1 << 2;
+const MARK_BITS: u32 = 1 << 3;
 const HAS_EXTRA_BIT: u32 = 1 << 4;
 const RELOCED_BIT: u32 = 1 << 5;
 const SIZE_SHIFT: u32 = 6;
@@ -86,18 +90,39 @@ impl ClauseAllocator {
     /// # Panics
     /// If the clause is longer than [`MAX_CLAUSE_SIZE`] or the arena would exceed `u32` words.
     pub fn alloc(&mut self, lits: &[Lit], learnt: bool) -> CRef {
+        self.alloc_inner(lits, learnt, None)
+    }
+
+    /// Stores a learnt clause with an LBD word after its activity word (see the
+    /// header layout). The activity starts at `0.0`.
+    ///
+    /// # Panics
+    /// As [`ClauseAllocator::alloc`].
+    pub fn alloc_with_lbd(&mut self, lits: &[Lit], lbd: u32) -> CRef {
+        self.alloc_inner(lits, true, Some(lbd))
+    }
+
+    #[inline]
+    fn alloc_inner(&mut self, lits: &[Lit], learnt: bool, lbd: Option<u32>) -> CRef {
         assert!(lits.len() <= MAX_CLAUSE_SIZE, "clause too long for the header");
-        let extra = learnt as usize;
+        debug_assert!(learnt || lbd.is_none());
+        let extra = learnt as usize + lbd.is_some() as usize;
         let offset = u32::try_from(self.mem.len()).expect("clause arena exceeds u32 words");
         u32::try_from(self.mem.len() + 1 + lits.len() + extra).expect("clause arena exceeds u32 words");
         let mut header = (lits.len() as u32) << SIZE_SHIFT;
         if learnt {
             header |= LEARNT_BIT | HAS_EXTRA_BIT;
         }
+        if lbd.is_some() {
+            header |= LBD_BIT;
+        }
         self.mem.push(header);
         self.mem.extend(lits.iter().map(|l| l.0));
         if learnt {
             self.mem.push(0.0f32.to_bits());
+        }
+        if let Some(lbd) = lbd {
+            self.mem.push(lbd);
         }
         CRef(offset)
     }
@@ -119,6 +144,11 @@ impl ClauseAllocator {
 
     pub fn has_extra(&self, cr: CRef) -> bool {
         self.header(cr) & HAS_EXTRA_BIT != 0
+    }
+
+    /// Whether the clause carries an LBD word ([`ClauseAllocator::alloc_with_lbd`]).
+    pub fn has_lbd(&self, cr: CRef) -> bool {
+        self.header(cr) & LBD_BIT != 0
     }
 
     #[inline]
@@ -144,8 +174,8 @@ impl ClauseAllocator {
 
     /// Number of words the clause occupies (MiniSat's `clauseWord32Size`).
     #[inline]
-    fn words(&self, cr: CRef) -> usize {
-        1 + self.size(cr) + self.has_extra(cr) as usize
+    pub fn words(&self, cr: CRef) -> usize {
+        1 + self.size(cr) + self.has_extra(cr) as usize + self.has_lbd(cr) as usize
     }
 
     #[inline]
@@ -165,6 +195,21 @@ impl ClauseAllocator {
     pub fn set_activity(&mut self, cr: CRef, act: f32) {
         let i = self.extra_index(cr);
         self.mem[i] = act.to_bits();
+    }
+
+    /// The LBD of a clause allocated with [`ClauseAllocator::alloc_with_lbd`].
+    #[inline]
+    pub fn lbd(&self, cr: CRef) -> u32 {
+        debug_assert!(self.has_lbd(cr), "clause without an LBD word");
+        self.mem[self.extra_index(cr) + 1]
+    }
+
+    /// Sets the LBD of a clause allocated with [`ClauseAllocator::alloc_with_lbd`].
+    #[inline]
+    pub fn set_lbd(&mut self, cr: CRef, lbd: u32) {
+        debug_assert!(self.has_lbd(cr), "clause without an LBD word");
+        let i = self.extra_index(cr) + 1;
+        self.mem[i] = lbd;
     }
 
     /// The clause's literals.
@@ -226,7 +271,7 @@ impl ClauseAllocator {
     /// updates `*cr` to the new reference. Later calls with the same old reference
     /// only follow the forwarding pointer.
     ///
-    /// The flags (learnt, deleted, mark) and the activity are copied.
+    /// The flags (learnt, deleted, mark, has-LBD), the activity and the LBD are copied.
     pub fn reloc(&mut self, cr: &mut CRef, to: &mut ClauseAllocator) {
         let old = *cr;
         if self.reloced(old) {
@@ -234,7 +279,11 @@ impl ClauseAllocator {
             return;
         }
         assert!(self.size(old) >= 1, "a relocated clause needs a word for the forwarding pointer");
-        let new = to.alloc(self.lits(old), self.learnt(old));
+        let new = if self.has_lbd(old) {
+            to.alloc_with_lbd(self.lits(old), self.lbd(old))
+        } else {
+            to.alloc(self.lits(old), self.learnt(old))
+        };
         // Copy the remaining header flags (MiniSat copies `mark`).
         to.mem[new.0 as usize] |= self.header(old) & (DELETED_BIT | MARK_BITS);
         if self.learnt(old) {
@@ -290,6 +339,31 @@ mod tests {
         assert_eq!(ca.wasted(), 4);
         ca.free(a);
         assert_eq!(ca.wasted(), 8);
+    }
+
+    #[test]
+    fn lbd_word_follows_the_activity() {
+        let mut ca = ClauseAllocator::new();
+        let a = ca.alloc(&[l(1), l(2), l(3)], true);
+        let b = ca.alloc_with_lbd(&[l(-1), l(4), l(5)], 3);
+        assert_eq!(b, CRef(5), "a plain learnt clause takes 1 + 3 + 1 words");
+        assert_eq!(ca.len_words(), 11, "the LBD clause takes one more word");
+        assert!(!ca.has_lbd(a));
+        assert!(ca.has_lbd(b) && ca.learnt(b) && ca.has_extra(b));
+        assert_eq!(ca.lbd(b), 3);
+        ca.set_activity(b, 1.5);
+        ca.set_lbd(b, 2);
+        assert_eq!((ca.activity(b), ca.lbd(b)), (1.5, 2));
+        assert_eq!(ca.lits(b), &[l(-1), l(4), l(5)]);
+        assert_eq!(ca.size(b), 3);
+
+        let mut to = ClauseAllocator::new();
+        let mut rb = b;
+        ca.reloc(&mut rb, &mut to);
+        assert!(to.has_lbd(rb));
+        assert_eq!((to.activity(rb), to.lbd(rb)), (1.5, 2));
+        ca.free(b);
+        assert_eq!(ca.wasted(), 6);
     }
 
     #[test]

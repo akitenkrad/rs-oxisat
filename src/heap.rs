@@ -103,6 +103,7 @@ impl Heap {
         self.heap.is_empty()
     }
 
+    #[inline]
     pub fn in_heap(&self, v: Var) -> bool {
         self.indices.get(v.index()).is_some_and(|&i| i != ABSENT)
     }
@@ -114,6 +115,7 @@ impl Heap {
 
     /// Restores the heap after the key of `v` *decreased* in heap order, i.e.
     /// its activity increased (MiniSat's `decrease`).
+    #[inline]
     pub fn decrease(&mut self, act: &[f64], v: Var) {
         let i = self.indices[v.index()];
         assert!(i != ABSENT, "decrease: variable not in heap");
@@ -145,6 +147,7 @@ impl Heap {
     ///
     /// # Panics
     /// If the heap is empty.
+    #[inline]
     pub fn remove_min(&mut self, act: &[f64]) -> Var {
         let x = self.heap[0];
         let last = *self.heap.last().expect("remove_min on an empty heap");

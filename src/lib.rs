@@ -20,19 +20,47 @@
 //! deletion, every clause shortened at level 0 and the final empty clause, in the
 //! textual or binary DRAT format that `drat-trim` checks. The proof sink only
 //! observes, so the search (and its statistics) is the same with or without it.
+//! Phase 7 tunes the hot paths to the speed of the C++ solver without changing
+//! the search.
+//! Phase 8 makes the solver a platform for comparing components: the decision
+//! heuristic ([`BranchHeuristic`]: [`Vsids`], [`Vmtf`]), the restart policy
+//! ([`RestartPolicy`]: [`Luby`], [`Glucose`]) and the learnt-clause reduction
+//! policy ([`ReductionPolicy`]: [`ActivityReduction`], [`LbdReduction`]) are type
+//! parameters of [`Solver`], statically dispatched. The defaults are MiniSat's
+//! components, so `Solver::new()` still searches exactly as C++ MiniSat 2.2.0;
+//! other combinations are built with [`Solver::with_components`]:
+//!
+//! ```
+//! use minisat_rs::{Glucose, LbdReduction, SolveResult, Solver, SolverOptions, Vmtf};
+//!
+//! let mut s = Solver::<Vmtf, Glucose, LbdReduction>::with_components(SolverOptions::default());
+//! let (a, b) = (s.new_var(), s.new_var());
+//! s.add_clause(&[a.pos_lit(), b.pos_lit()]);
+//! s.add_clause(&[a.neg_lit()]);
+//! assert_eq!(s.solve(), SolveResult::Sat);
+//! ```
+//!
+//! See `docs/components.md` for the trait design and a comparison of the
+//! combinations on the SATLIB sets.
 
+pub mod branch;
 pub mod check;
 pub mod clause;
 pub mod dimacs;
 pub mod heap;
 pub mod proof;
+pub mod reduction;
 pub mod reference;
+pub mod restart;
 pub mod solver;
 mod sort;
 pub mod types;
 
+pub use branch::{BranchHeuristic, Vmtf, Vsids};
 pub use check::check_model;
 pub use dimacs::{Cnf, ParseError, ParseErrorKind, ParseWarning};
 pub use proof::{DratFormat, DratWriter, ProofSink};
+pub use reduction::{ActivityReduction, LbdReduction, ReductionPolicy};
+pub use restart::{Glucose, Luby, RestartPolicy};
 pub use solver::{SolveResult, Solver, SolverOptions, Stats};
 pub use types::{LBool, Lit, Var};
