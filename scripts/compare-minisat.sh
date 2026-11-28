@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compare rs-minisat with the C++ MiniSat 2.2.0 core solver, instance by instance.
+# Compare oxisat with the C++ MiniSat 2.2.0 core solver, instance by instance.
 #
 # usage: scripts/compare-minisat.sh <dir> [<solver option> ...]
 #   e.g. scripts/compare-minisat.sh bench/satlib/uuf50-218
@@ -12,7 +12,7 @@
 # bench/, because the C++ parser rejects that trailer. Both solvers run on the same
 # copy:
 #   C++  : bench/minisat-2.2.0/core/minisat_release (override with MINISAT_CPP=...)
-#   Rust : target/release/rs-minisat (built here with cargo build --release)
+#   Rust : target/release/oxisat (built here with cargo build --release)
 # For each, the answer (exit 10 = SAT, 20 = UNSAT), decisions, conflicts,
 # propagations and wall time are recorded in bench/compare/<dir name>.tsv (with
 # options: bench/compare/<dir name>_<options>.tsv).
@@ -50,7 +50,7 @@ if [ ! -x "$CPP" ]; then
     exit 2
 fi
 cargo build --release --quiet --manifest-path "$ROOT/Cargo.toml"
-RS="$ROOT/target/release/rs-minisat"
+RS="$ROOT/target/release/oxisat"
 TIMEOUT="${TIMEOUT:-0}"
 
 name="$(basename "$dir")"

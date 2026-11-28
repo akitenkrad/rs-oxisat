@@ -1,8 +1,10 @@
-# Replaceable components (phase 8)
+**English** | [日本語](components.ja.md)
 
-Phases 1–7 reproduced the MiniSat 2.2.0 core solver: on every SATLIB set checked, the
+# Replaceable components
+
+The MiniSat 2.2 core reproduction matches the MiniSat 2.2.0 core solver: on every SATLIB set checked, the
 conflict, decision and propagation counts equal those of the C++ binary, at the same
-speed. Phase 8 turns that solver into a platform for experiments: the decision
+speed. Replaceable components turn that solver into a platform for experiments: the decision
 heuristic, the restart policy and the learnt-clause reduction policy are now type
 parameters of `Solver`, and each has a new implementation next to MiniSat's.
 
@@ -21,7 +23,7 @@ pub struct Solver<B: BranchHeuristic = Vsids, R: RestartPolicy = Luby, D: Reduct
 Library:
 
 ```rust
-use minisat_rs::{Glucose, LbdReduction, Solver, SolverOptions, Vmtf, Vsids};
+use oxisat::{Glucose, LbdReduction, Solver, SolverOptions, Vmtf, Vsids};
 
 let mut minisat = Solver::new();                       // Solver<Vsids, Luby, ActivityReduction>
 let mut glucose_like = Solver::<Vsids, Glucose, LbdReduction>::with_components(SolverOptions::default());
@@ -57,8 +59,8 @@ The binary prints the combination as `c components: vsids luby activity`.
 The components are statically dispatched: no `dyn`, no function pointers. The calls
 sit on the hottest paths outside `propagate` (a variable bump per seen literal in
 `analyze`, a heap or queue update per unassigned variable in `cancel_until`), and with
-generics they compile to the same code as the phase 7 solver for the default
-combination. `propagate` does not call any component.
+generics they compile to the same code as the tuned monomorphic solver (the solver
+before components became replaceable) for the default combination. `propagate` does not call any component.
 
 What the solver keeps for itself: the trail, levels and reasons, the clause arena and
 watch lists, conflict analysis and minimisation, the saved phases (`polarity`, phase
@@ -137,7 +139,7 @@ Storage: with `D::STORES_LBD` a learnt clause is allocated with
 `ClauseAllocator::alloc_with_lbd`, which appends a second extra word after the activity
 word and sets header bit 2 (`has_lbd`, one of the two bits MiniSat reserves for `mark`).
 Garbage collection copies the word. Other clauses, and every clause of the default
-combination, keep the phase 7 layout (header, literals, activity for learnt clauses),
+combination, keep the layout of the solver before this change (header, literals, activity for learnt clauses),
 so the default memory footprint is unchanged and `MAX_CLAUSE_SIZE` stays at
 2^26 − 1 literals. The cost of the word is paid only by the LBD-based reduction.
 
@@ -204,11 +206,10 @@ variable.
 ## Default configuration: unchanged search and speed
 
 The default combination (`Vsids`, `Luby`, `ActivityReduction`) must search exactly as
-phase 7, hence as C++ MiniSat 2.2.0, and run at the same speed.
+the tuned monomorphic solver, hence as C++ MiniSat 2.2.0, and run at the same speed.
 
-**Search.** `scripts/compare-minisat.sh` on every set after phase 8: answers,
-conflicts, decisions and propagations equal the C++ core solver's on every instance
-(log: `bench/compare-phase8.log`).
+**Search.** `scripts/compare-minisat.sh` on every set after this change: answers,
+conflicts, decisions and propagations equal the C++ core solver's on every instance.
 
 | set | instances | identical answers / conflicts / decisions / propagations | time C++ (s) | time Rust (s) | Rust / C++ |
 |---|---:|---:|---:|---:|---:|
@@ -237,14 +238,15 @@ With options (all instances identical in answer, conflicts, decisions and propag
 | flat200-479 | `-rnd-freq=0.05 -rnd-seed=12345 -rnd-init` | 0.996 | 1.020 | 1.023 |
 
 The sets below 0.1 s per instance mostly measure process start-up and parsing; their
-ratios move by a few percent between runs (as in phase 7).
+ratios move by a few percent between runs (as measured in the profile-guided tuning
+section of [benchmarks.md](benchmarks.md)).
 
-**Speed against phase 7.** The phase 7 binary (commit `e50c643`, built from a worktree
-under `bench/`) and the phase 8 binary on the ten-instance uuf250-1065 subset of phase 7
-(01, 021, 031, 033, 034, 051, 053, 079, 081, 092), sequentially, the order of the two
+**Speed against the tuned monomorphic solver.** The binary before this change (built
+from commit `e50c643`) and the binary after it on the ten-instance uuf250-1065 subset
+used in the profile-guided tuning section of [benchmarks.md](benchmarks.md) (01, 021, 031, 033, 034, 051, 053, 079, 081, 092), sequentially, the order of the two
 binaries alternating per instance, 3 rounds, each run under `/usr/bin/time -l`:
 
-| measure | phase 7 (per round) | phase 8 (per round) | median ratio phase 8 / phase 7 |
+| measure | before (per round) | after (per round) | median ratio after / before |
 |---|---|---|---:|
 | wall (s) | 32.36, 32.34, 32.53 | 32.66, 32.68, 32.57 | 1.009 |
 | cycles (10⁹) | 127.47, 127.42, 127.49 | 128.33, 128.39, 127.96 | **1.007** |
@@ -258,13 +260,14 @@ instantiations in the binary, the inliner stopped inlining `Heap::decrease`,
 `Heap::remove_min`, `Vsids::bump` and `Vsids::pick` into the default solver; they are now
 marked `#[inline]` / `#[inline(always)]`. Before these two changes the subset ratio was
 +0.9 % cycles and +5.2 % instructions; after them +0.7 % cycles and +2.9 %
-instructions, about the per-round noise of cycle ratios measured in phase 7 (±1 %).
+instructions, about the per-round noise of cycle ratios (±1 %) measured in the profile-guided tuning
+section of [benchmarks.md](benchmarks.md).
 
 ## Comparison of the combinations
 
 `scripts/compare-components.sh <set> -j 4 -branch=.. -restart=.. -reduce=..` for each of
-the eight combinations on each set, with the default constants (log:
-`bench/components/batch-phase8.log`, per-instance TSVs in `bench/components/`). Every
+the eight combinations on each set, with the default constants; the script writes per-instance TSVs under
+`bench/components/`. Every
 answer was checked: against the C++ answers in `bench/compare/<set>.tsv`, and every SAT
 model against the CNF by the binary itself. No answer differed and no run failed or
 timed out (`TIMEOUT=600`). Times are wall-clock sums with 4 instances in parallel on a
@@ -438,7 +441,7 @@ Within the range of these runs:
   LBD word in the arena and its relocation, the VMTF queue, the bounded queue, Luby's
   budgets and Glucose's restart and blocking rules.
 - Every SATLIB set with every combination: all answers correct (see the tables above).
-- `scripts/check-drat.sh` (log: `bench/drat/drat-phase8.log`), 8 parallel jobs:
+- `scripts/check-drat.sh`, 8 parallel jobs:
 
 | set | format | combination | UNSAT | VERIFIED | (a) = (b) | solve (a) (s) | solve (b) (s) | drat-trim total (s) | proofs total |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|

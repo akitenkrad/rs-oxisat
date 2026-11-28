@@ -1,4 +1,4 @@
-//! `rs-minisat [OPTIONS] [FILE]` — solve a DIMACS CNF and print the result in
+//! `oxisat [OPTIONS] [FILE]` — solve a DIMACS CNF and print the result in
 //! SAT-competition format. Reads stdin when FILE is absent.
 //!
 //! The search options use MiniSat 2.2's `core` syntax (`-name=value`, and
@@ -6,7 +6,7 @@
 //! `-var-decay`, `-cla-decay`, `-rnd-freq`, `-rnd-seed`, `-ccmin-mode`,
 //! `-phase-saving`, `-rnd-init`, `-luby`, `-rfirst`, `-rinc`, `-gc-frac`.
 //!
-//! Phase 8 adds the component choice in the same syntax: `-branch=vsids|vmtf`,
+//! The components are chosen in the same syntax: `-branch=vsids|vmtf`,
 //! `-restart=luby|glucose`, `-reduce=activity|lbd` (defaults: vsids, luby,
 //! activity, i.e. MiniSat 2.2), plus the constants `-glucose-k`, `-glucose-r`,
 //! `-reduce-first` and `-reduce-inc`. Each of the eight combinations is a separate
@@ -26,15 +26,15 @@ use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use minisat_rs::dimacs::{self, Cnf};
-use minisat_rs::{
+use oxisat::dimacs::{self, Cnf};
+use oxisat::{
     ActivityReduction, BranchHeuristic, DratFormat, DratWriter, Glucose, LBool, LbdReduction, Luby, ReductionPolicy, RestartPolicy, SolveResult,
     Solver, SolverOptions, Vmtf, Vsids, check_model,
 };
 
 const LINE_WIDTH: usize = 80;
 
-const USAGE: &str = "usage: rs-minisat [OPTIONS] [FILE]
+const USAGE: &str = "usage: oxisat [OPTIONS] [FILE]
 
 Reads a DIMACS CNF from FILE, or stdin if absent.
 Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 1 = error.
@@ -56,7 +56,7 @@ Options (MiniSat 2.2 core syntax and defaults):
   -ccmin-mode=<int32> [0, 2]   conflict clause minimisation (default: 2)
   -phase-saving=<int32> [0, 2] phase saving level (default: 2)
 
-Components (phase 8; defaults are MiniSat 2.2's):
+Components (defaults are MiniSat 2.2's):
   -branch=vsids|vmtf           decision heuristic (default: vsids)
   -restart=luby|glucose        restart policy (default: luby)
   -reduce=activity|lbd         learnt-clause reduction (default: activity)

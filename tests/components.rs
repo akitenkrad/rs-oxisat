@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use common::rup;
 use common::{SplitMix64, random_3sat, splr_is_sat};
-use minisat_rs::{
+use oxisat::{
     ActivityReduction, BranchHeuristic, Cnf, DratFormat, DratWriter, Glucose, LBool, LbdReduction, Lit, Luby, ReductionPolicy, RestartPolicy,
     SolveResult, Solver, SolverOptions, Stats, Vmtf, Vsids, check_model, reference,
 };

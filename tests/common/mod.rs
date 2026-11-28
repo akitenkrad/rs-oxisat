@@ -3,7 +3,7 @@
 
 pub mod rup;
 
-use minisat_rs::{Cnf, Lit, Solver, SolverOptions, Var, check_model};
+use oxisat::{Cnf, Lit, Solver, SolverOptions, Var, check_model};
 use splr::{Certificate, SolverError};
 
 /// SplitMix64 (Steele, Lea, Flood 2014). Deterministic across platforms.
@@ -74,7 +74,7 @@ pub fn load_with(cnf: &Cnf, opts: SolverOptions) -> Solver {
 
 /// Solver model as plain booleans (`Undef` -> false).
 pub fn bool_model(s: &Solver) -> Vec<bool> {
-    s.model().iter().map(|&v| v == minisat_rs::LBool::True).collect()
+    s.model().iter().map(|&v| v == oxisat::LBool::True).collect()
 }
 
 /// Options that make restarts, `reduce_db` and garbage collection happen

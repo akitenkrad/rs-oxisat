@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check rs-minisat's DRAT proofs with drat-trim, instance by instance.
+# Check oxisat's DRAT proofs with drat-trim, instance by instance.
 #
 # usage: scripts/check-drat.sh <dir> [-j N] [--binary] [<solver option> ...]
 #   e.g. scripts/check-drat.sh bench/satlib/uuf50-218
@@ -9,7 +9,7 @@
 # For every *.cnf in <dir>, a copy with SATLIB's '%' trailer removed (everything
 # from the first line starting with '%') is written to a temporary directory under
 # bench/, as scripts/compare-minisat.sh does. On that copy:
-#   (a) target/release/rs-minisat solves it without a proof;
+#   (a) target/release/oxisat solves it without a proof;
 #   (b) it solves it again with --proof (text, or binary with --binary);
 #   (c) the answers and the conflict / decision / propagation counts of (a) and
 #       (b) must be equal (a SAT answer is also checked against the CNF by the
@@ -27,7 +27,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-RS="$ROOT/target/release/rs-minisat"
+RS="$ROOT/target/release/oxisat"
 DRAT_TRIM="${DRAT_TRIM:-$ROOT/bench/drat-trim/drat-trim}"
 
 # Runs "$@" with stdout to $1 and stderr discarded; prints "<exit code> <wall seconds>".

@@ -1,15 +1,20 @@
 [package]
-name = "rs-minisat"
+name = "oxisat"
 version = "0.1.0"
 edition = "2024"
-description = "A pure-Rust reimplementation of MiniSat 2.2 for learning and research"
+description = "An unofficial pure-Rust reimplementation of the MiniSat 2.2 CDCL SAT solver, with DRAT proofs and swappable components"
+license = "MIT"
+repository = "https://github.com/akitenkrad/rs-oxisat"
+readme = "README.md"
+keywords = ["sat", "sat-solver", "cdcl", "minisat", "drat"]
+categories = ["algorithms", "mathematics", "science", "command-line-utilities"]
 
 [lib]
-name = "minisat_rs"
+name = "oxisat"
 path = "src/lib.rs"
 
 [[bin]]
-name = "rs-minisat"
+name = "oxisat"
 path = "src/main.rs"
 
 [dependencies]
@@ -17,8 +22,8 @@ path = "src/main.rs"
 [dev-dependencies]
 splr = "0.19"
 
-# Measured in phase 7 (docs/benchmarks.md): one codegen unit and no unwinding make the
-# solver about 3.5% faster in CPU cycles on uuf250-1065; fat LTO added nothing on top.
+# Measured while tuning the hot paths (docs/benchmarks.md): one codegen unit and no
+# unwinding make the solver about 3.5% faster in CPU cycles on uuf250-1065; fat LTO added nothing on top.
 # Tests ignore `panic` (cargo always builds them with unwinding).
 [profile.release]
 codegen-units = 1

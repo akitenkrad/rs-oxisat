@@ -1,0 +1,122 @@
+**English** | [日本語](verification.ja.md)
+
+# Verification
+
+oxisat is checked in three independent ways: the Rust test suite (answers, models,
+learnt clauses and proofs against built-in oracles), instance-by-instance comparison
+with the C++ MiniSat 2.2.0 core solver (the search statistics must be identical), and
+DRAT proof checking with drat-trim.
+
+## Test suite
+
+```bash
+cargo test                                   # unit, edge-case, CLI, differential, learning, stress, DRAT
+cargo test --release -- --include-ignored    # also the slow SATLIB proof tests
+cargo clippy --all-targets -- -D warnings
+```
+
+| file | what it checks |
+|---|---|
+| `tests/differential.rs` | 1,000 random 3-SAT instances (20–50 variables, clauses = round(4.26 × vars), fixed seeds) solved by oxisat, the built-in reference DPLL (`oxisat::reference`) and [splr](https://crates.io/crates/splr); all three must agree and every model is checked clause by clause. Also 300 instances with 60–100 variables, compared with splr only |
+| `tests/learning.rs` | every learnt clause `C` is implied by the input (`CNF ∧ ¬C` is UNSAT by the reference DPLL), on 300 instances with 20–40 variables, also with each minimisation mode |
+| `tests/stress.rs` | options that make restarts, reductions, simplification and garbage collection fire constantly; answers against the reference and splr; the test asserts that those paths actually ran. In debug builds every garbage collection also checks the clause-database invariants |
+| `tests/drat.rs` | every UNSAT proof, text and binary, is checked by a small forward RUP checker in `tests/common`; answers and statistics are identical with and without a proof; with drat-trim present, some proofs (and the CLI's) are also checked by it |
+| `tests/components.rs` | the seven non-default component combinations run through the differential, learnt-soundness, stress and DRAT checks |
+| `tests/edge_cases.rs`, `tests/cli.rs` | corner cases of the solver and the parser; output format and exit codes of the binary |
+
+splr is a dev-dependency only. The tests that use SATLIB files or drat-trim look for
+them under `bench/` and are skipped (with a message) when they are absent.
+
+## External tools in `bench/`
+
+The scripts expect the following under `bench/` (which is gitignored, so nothing there is
+committed):
+
+| path | what | how to obtain |
+|---|---|---|
+| `bench/satlib/<set>/` | SATLIB benchmark instances | `scripts/fetch-satlib.sh` (below) |
+| `bench/minisat-2.2.0/core/minisat_release` | the C++ MiniSat 2.2.0 core solver | download the MiniSat 2.2.0 source release into `bench/minisat-2.2.0`, then build the release binary of `core` (`make r` in `core/` with `MROOT` set to the source directory). Recent compilers may need two small portability fixes to the 2.2.0 source (a default argument on a `friend` declaration of `mkLit` in `core/SolverTypes.h`, and a missing `memUsedPeak` on macOS in `utils/System.cc`); they do not affect the search. `MINISAT_CPP=<path>` points `compare-minisat.sh` at a binary elsewhere |
+| `bench/drat-trim/drat-trim` | the drat-trim proof checker | clone drat-trim into `bench/drat-trim` and build it with `make` |
+
+### SATLIB
+
+```text
+# usage: scripts/fetch-satlib.sh <set> [<set> ...]
+#   e.g. scripts/fetch-satlib.sh uf20-91 uuf50-218
+#        scripts/fetch-satlib.sh uf50-218 uuf50-218 uf100-430 uuf100-430 uf250-1065 uuf250-1065
+#        scripts/fetch-satlib.sh GCP/flat200-479 PLANNING/Logistics/logistics DIMACS/AIM/aim
+```
+
+A plain set name is a uniform random 3-SAT set from the
+[SATLIB RND3SAT page](https://www.cs.ubc.ca/~hoos/SATLIB/benchm.html); a name containing
+`/` is a path below SATLIB's `Benchmarks/SAT` directory, stored under its last
+component (e.g. `bench/satlib/flat200-479/`). Every `*.cnf` of the archive ends up flat
+in `bench/satlib/<name>/`. A set whose directory already holds `.cnf` files is skipped;
+`FORCE=1` refetches. SATLIB has no `uuf20-91`; the smallest unsatisfiable random set is
+`uuf50-218`.
+
+## Scripts
+
+All scripts build or use `target/release/oxisat` (run `cargo build --release` first)
+and pass extra MiniSat-style solver options through.
+
+### `scripts/check-satlib.sh`: verdicts
+
+```bash
+scripts/check-satlib.sh bench/satlib/uf20-91 sat
+scripts/check-satlib.sh bench/satlib/uuf50-218 unsat
+scripts/check-satlib.sh bench/satlib/uf20-91 sat -restart=glucose -reduce=lbd
+```
+
+Runs the binary on every `.cnf` of a directory and expects exit code 10 (`sat`) or 20
+(`unsat`); the binary itself checks every model. Prints the pass/fail count, the total
+and the maximum per-instance wall time.
+
+### `scripts/compare-minisat.sh`: exactness against C++ MiniSat
+
+```bash
+scripts/compare-minisat.sh bench/satlib/uuf50-218
+scripts/compare-minisat.sh bench/satlib/uf50-218 -rnd-freq=0.05 -ccmin-mode=1
+```
+
+Both solvers run on the same copy of each instance (SATLIB's `%` trailer removed,
+because the C++ parser rejects it), with the same options. The answer, decisions,
+conflicts, propagations and wall time of each are recorded in
+`bench/compare/<set>.tsv`. The summary reports answer disagreements (must be 0) and the
+number of instances whose conflict, decision and propagation counts are all identical.
+With the default options the expected result is "all three" identical on every
+instance; for example:
+
+```text
+uf50-218: 1000 instances (1000 SAT by C++)
+  answer disagreements: 0, solver failures: 0
+  identical conflicts: 1000/1000, identical decisions: 1000/1000, identical propagations: 1000/1000, all three: 1000/1000
+```
+
+`TIMEOUT=<seconds>` kills runs that take longer (counted as failures). The sets
+compared and the full results are in [benchmarks.md](benchmarks.md).
+
+### `scripts/check-drat.sh`: DRAT proofs
+
+```bash
+scripts/check-drat.sh bench/satlib/uuf50-218 -j 8
+scripts/check-drat.sh bench/satlib/uuf100-430 --binary
+```
+
+For every instance: solve without a proof, solve again with `--proof`, require equal
+answers and equal conflict / decision / propagation counts, and, if UNSAT, require
+drat-trim to print `s VERIFIED`. Results go to `bench/drat/<set>.tsv`; the summary
+reports the VERIFIED count, solve times with and without a proof, drat-trim time and
+proof sizes. `-j N` runs N instances in parallel.
+
+### `scripts/compare-components.sh`: other component combinations
+
+```bash
+scripts/compare-components.sh bench/satlib/flat200-479 -j 4 -restart=glucose -reduce=lbd
+```
+
+Solves every instance with the given combination and compares the answer with the one
+C++ MiniSat gave (from `bench/compare/<set>.tsv`, if present) or with the `uf`/`uuf`
+naming convention. Per-instance statistics go to `bench/components/<set>_<options>.tsv`;
+the script exits non-zero on a wrong answer or a solver failure. See
+[components.md](components.md) for the comparison of all combinations.

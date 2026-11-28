@@ -3,8 +3,8 @@
 mod common;
 
 use common::{bool_model, load};
-use minisat_rs::dimacs::parse_str;
-use minisat_rs::{Cnf, LBool, Lit, SolveResult, Solver, check_model, reference};
+use oxisat::dimacs::parse_str;
+use oxisat::{Cnf, LBool, Lit, SolveResult, Solver, check_model, reference};
 
 fn l(d: i32) -> Lit {
     Lit::from_dimacs(d).unwrap()

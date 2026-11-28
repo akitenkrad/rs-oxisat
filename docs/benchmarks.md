@@ -1,11 +1,15 @@
+**English** | [日本語](benchmarks.ja.md)
+
 # Benchmarks
 
-## Phase 2: two-watched-literal propagation
+The sections follow the order in which the solver was built; each one measures the change it describes.
 
-Phase 2 replaced the internals of `Solver` with a clause arena, MiniSat 2.2-style
+## Two-watched-literal propagation
+
+This change replaced the internals of `Solver` with a clause arena, MiniSat 2.2-style
 two-watched-literal (2WL) unit propagation and a trail with decision levels. The search
 itself is still plain DPLL with the same branching as the reference solver
-(`minisat_rs::reference`): lowest-index unassigned variable, `false` first, chronological
+(`oxisat::reference`): lowest-index unassigned variable, `false` first, chronological
 backtracking. The two solvers therefore explore the same search tree, which the benchmark
 checks on every file (equal conflicts; equal decisions on UNSAT; `Solver` ≥ reference on
 SAT, because the reference stops once every clause is satisfied while `Solver` assigns
@@ -76,9 +80,9 @@ because a watched literal that becomes unassigned again is still a valid watch. 
 reference does no explicit undo work either, but it pays the full rescan again on the
 next propagation.
 
-## Phase 3: CDCL
+## CDCL
 
-Phase 3 turned `Solver` into a conflict-driven clause-learning (CDCL) solver: every
+This change turned `Solver` into a conflict-driven clause-learning (CDCL) solver: every
 conflict is analysed into a first-UIP learnt clause (a port of MiniSat 2.2's
 `Solver::analyze` without clause minimisation), the solver backjumps to the clause's
 asserting level, and the learnt clause is stored and propagates its asserting literal.
@@ -88,11 +92,11 @@ yet; every learnt clause is kept until the solver is dropped.
 
 Because learning changes the search tree, `propagation_bench` no longer checks that
 `Solver` and the reference explore the same tree; it checks verdicts and models only.
-The phase-2 section above describes the benchmark as it was at that phase.
+The two-watched-literal section above describes the benchmark as it was before this change.
 
 ### Setup
 
-Same machine and compiler as phase 2 (Apple M4 Pro, `rustc 1.99.0 (b940084d7 2026-09-28)`).
+Same machine and compiler as the two-watched-literal measurements (Apple M4 Pro, `rustc 1.99.0 (b940084d7 2026-09-28)`).
 `uf100-430` (1,000 SAT) and `uuf100-430` (1,000 UNSAT) were fetched with
 `scripts/fetch-satlib.sh uf100-430 uuf100-430`.
 
@@ -107,16 +111,16 @@ cargo run --release --example cdcl_bench -- bench/satlib/uuf100-430
 times `Solver` construction + `add_clause` + `solve`, as `propagation_bench` does. Times
 are single runs, summed over the 1,000 files of a set.
 
-### uf50-218 and uuf50-218: phase-2 DPLL vs phase-3 CDCL
+### uf50-218 and uuf50-218: 2WL DPLL vs CDCL
 
-The DPLL rows are the phase-2 `Solver` (2WL) numbers recorded above.
+The 2WL DPLL rows are the `Solver` (2WL) numbers recorded above.
 
 | set | solver | total time (ms) | decisions | conflicts | propagations |
 |---|---|---:|---:|---:|---:|
-| uf50-218 | phase 2 DPLL | 140.4 | 185569 | 175786 | 2007244 |
-| uf50-218 | phase 3 CDCL | 90.4 | 70783 | 46665 | 701458 |
-| uuf50-218 | phase 2 DPLL | 331.3 | 478905 | 479905 | 5306366 |
-| uuf50-218 | phase 3 CDCL | 192.9 | 145076 | 116403 | 1620160 |
+| uf50-218 | 2WL DPLL | 140.4 | 185569 | 175786 | 2007244 |
+| uf50-218 | CDCL | 90.4 | 70783 | 46665 | 701458 |
+| uuf50-218 | 2WL DPLL | 331.3 | 478905 | 479905 | 5306366 |
+| uuf50-218 | CDCL | 192.9 | 145076 | 116403 | 1620160 |
 
 CDCL needs 3.8× fewer conflicts on uf50-218 and 4.1× fewer on uuf50-218, and 2.6× / 3.3×
 fewer decisions. Total time drops less (1.6× / 1.7×), because each conflict now costs an
@@ -159,15 +163,15 @@ every level that played no part in the conflict, up to the second-highest level 
 learnt clause, where the clause becomes unit and asserts its literal at once. Levels in
 between, whose decisions were irrelevant, are not re-explored one flip at a time.
 
-## Phase 4: VSIDS, restarts, clause-database reduction and garbage collection
+## VSIDS, restarts, clause-database reduction and garbage collection
 
-Phase 4 ports the rest of MiniSat 2.2's core search (`core/Solver.cc`, `mtl/Heap.h`,
+This change ports the rest of MiniSat 2.2's core search (`core/Solver.cc`, `mtl/Heap.h`,
 `mtl/Sort.h`) with MiniSat's default options (`SolverOptions::default()`):
 
 - **VSIDS**: variable activities bumped in `analyze`, decayed by `var_decay = 0.95` per
   conflict, rescaled above `1e100`; branching takes the most active unassigned variable from
   a binary heap whose tie behaviour matches `mtl/Heap.h`. The polarity is still MiniSat's
-  default (negative literal first); phase saving comes in phase 5.
+  default (negative literal first); phase saving comes with the complete core (next section).
 - **Luby restarts**: `search` is called with a conflict budget of `luby(2, i) * 100`.
 - **Learnt-clause reduction** (`reduceDB`): clause activities (`f32`, bumped in `analyze`,
   decayed by `clause_decay = 0.999`), a learnt-clause limit starting at a third of the
@@ -200,18 +204,18 @@ cargo run --release --example cdcl_bench -- bench/satlib/uuf100-430 geometric
 `cdcl_bench` times `Solver` construction + `add_clause` + `solve` per file (single runs),
 and now also reports the restart / reduction / GC counters and the slowest instance.
 
-### uf100-430 and uuf100-430: phase 3 vs phase 4
+### uf100-430 and uuf100-430: CDCL vs VSIDS/Luby/reduceDB
 
-The phase-3 rows are the numbers recorded in the phase-3 section above.
+The CDCL rows are the numbers recorded in the CDCL section above.
 
 | set | solver | total time (ms) | decisions | conflicts | propagations |
 |---|---|---:|---:|---:|---:|
-| uf100-430 | phase 3 (CDCL, fixed order) | 3206.8 | 1239062 | 954088 | 21872432 |
-| uf100-430 | phase 4 (VSIDS, Luby, reduceDB) | 673.9 | 297529 | 233109 | 5587328 |
-| uuf100-430 | phase 3 (CDCL, fixed order) | 10111.0 | 3163808 | 2555499 | 57077145 |
-| uuf100-430 | phase 4 (VSIDS, Luby, reduceDB) | 1396.5 | 593956 | 499639 | 11602523 |
+| uf100-430 | CDCL with a fixed order | 3206.8 | 1239062 | 954088 | 21872432 |
+| uf100-430 | VSIDS/Luby/reduceDB | 673.9 | 297529 | 233109 | 5587328 |
+| uuf100-430 | CDCL with a fixed order | 10111.0 | 3163808 | 2555499 | 57077145 |
+| uuf100-430 | VSIDS/Luby/reduceDB | 1396.5 | 593956 | 499639 | 11602523 |
 
-Phase 4 needs 4.1× fewer conflicts on uf100-430 and 5.1× fewer on uuf100-430, and is
+VSIDS/Luby/reduceDB needs 4.1× fewer conflicts on uf100-430 and 5.1× fewer on uuf100-430, and is
 4.8× / 7.2× faster. The average learnt clause shrinks from 11.05 to 8.51 literals (uf100)
 and from 10.51 to 7.88 (uuf100). Model check: 0 bad models.
 
@@ -266,7 +270,7 @@ and the rows differ by at most about 20 % in time and 16 % in conflicts.
 
 ### What each mechanism buys
 
-VSIDS is where almost all of the gain over phase 3 comes from. Bumping the variables met in
+VSIDS is where almost all of the gain over CDCL with a fixed order comes from. Bumping the variables met in
 conflict analysis and decaying the rest concentrates branching on the variables involved in
 recent conflicts, so successive conflicts share variables and the learnt clauses combine
 into short, strong ones; branching in a fixed index order ignores the conflicts entirely.
@@ -284,9 +288,9 @@ not run on those sets). Simplification removes clauses made permanently
 satisfied by level-0 units, and garbage collection returns the arena words of removed
 clauses, so memory follows the live database instead of everything ever learnt.
 
-## Phase 5: the rest of the MiniSat 2.2 core, and exactness against C++ MiniSat
+## The rest of the MiniSat 2.2 core, and exactness against C++ MiniSat
 
-Phase 5 ports the last pieces of MiniSat 2.2's `core/Solver.cc` and checks the result
+This change ports the last pieces of MiniSat 2.2's `core/Solver.cc` and checks the result
 against the original C++ solver, instance by instance:
 
 - **Learnt-clause minimisation** (`ccmin_mode`, default 2): `analyze` now minimises the
@@ -314,27 +318,27 @@ against the original C++ solver, instance by instance:
   in the `v` lines. The binary also accepts MiniSat's search options with the same syntax
   (`-ccmin-mode=1`, `-rnd-freq=0.05`, `-no-luby`, ...), so both solvers can be run with
   identical settings.
-- `RS_MINISAT_TRACE=1` makes the solver print every decision, conflict, learnt clause and
+- `OXISAT_TRACE=1` makes the solver print every decision, conflict, learnt clause and
   restart to stderr, for locating a divergence.
 
-### Audit of phase 4 against the C++ source
+### Audit of the VSIDS/Luby/reduceDB code against the C++ source
 
-Phase 4 had ported three details from memory. Against `bench/minisat-2.2.0` they were
+The VSIDS/Luby/reduceDB code had ported three details from memory. Against `bench/minisat-2.2.0` they were
 already right:
 
 - `propagate` calls `watches.cleanAll()` once at its start and then reads `watches[p]`
-  (`operator[]`, not `lookup`); phase 4 does the same.
+  (`operator[]`, not `lookup`); the Rust code does the same.
 - `mtl/Sort.h`: selection sort up to 15 elements, otherwise Hoare partitioning around
-  `array[size / 2]` with recursion on `[0, i)` and `[i, size)`; phase 4 matches line by
+  `array[size / 2]` with recursion on `[0, i)` and `[i, size)`; the Rust code matches line by
   line.
 - `solve_` sets `max_learnts = nClauses() * learntsize_factor` (no lower bound; the
   `min_learnts_lim` of later MiniSat versions does not exist in 2.2.0),
   `learntsize_adjust_confl = 100` and `learntsize_adjust_cnt = 100` on every call;
-  phase 4 matches.
+  the Rust code matches.
 
-The audit found these differences elsewhere (all fixed or documented in phase 5):
+The audit found these differences elsewhere (all fixed or documented in the complete core):
 
-| difference in phase 4 | effect | phase 5 |
+| difference in VSIDS/Luby/reduceDB | effect | complete core |
 |---|---|---|
 | `decisions` counted after `pickBranchLit`, only for assigned literals | statistic only (SAT runs: one decision fewer) | counted before the call, as MiniSat |
 | CLI created the header's number of variables before adding clauses | unused declared variables would be decided on; `decisions` differs on such files | variables created on demand, as `readClause` |
@@ -428,25 +432,26 @@ start-up and both solvers are within a few per cent. On uf250-1065 and uuf250-10
 the search dominates, our solver takes about 1.39× as long as the C++ one for the same
 search.
 
-### Phase 4 → phase 5 on uf250-1065 and uuf250-1065
+### VSIDS/Luby/reduceDB → complete core on uf250-1065 and uuf250-1065
 
-The phase-4 rows are the numbers recorded in the phase-4 section (`cdcl_bench` counts and
-`check-satlib.sh` wall time); the phase-5 counts are the totals from `compare-minisat.sh`,
+The VSIDS/Luby/reduceDB rows are the numbers recorded in the VSIDS section (`cdcl_bench` counts and
+`check-satlib.sh` wall time); the complete-core counts are the totals from `compare-minisat.sh`,
 the time from `check-satlib.sh` below.
 
-| set | phase | decisions | conflicts | propagations | wall time (s) |
+| set | solver | decisions | conflicts | propagations | wall time (s) |
 |---|---|---:|---:|---:|---:|
-| uf250-1065 | 4 | 18200602 | 15054471 | 667612174 | 99.40 |
-| uf250-1065 | 5 | 13440333 | 11067356 | 495428022 | 68.15 |
-| uuf250-1065 | 4 | 68324246 | 56790225 | 2501476006 | 400.12 |
-| uuf250-1065 | 5 | 56486406 | 46917179 | 2085738855 | 307.61 |
+| uf250-1065 | VSIDS/Luby/reduceDB | 18200602 | 15054471 | 667612174 | 99.40 |
+| uf250-1065 | complete core | 13440333 | 11067356 | 495428022 | 68.15 |
+| uuf250-1065 | VSIDS/Luby/reduceDB | 68324246 | 56790225 | 2501476006 | 400.12 |
+| uuf250-1065 | complete core | 56486406 | 46917179 | 2085738855 | 307.61 |
 
-With both features switched off (`-ccmin-mode=0 -phase-saving=0`), phase 5 reproduces the
-phase-4 search exactly: on uuf100-430 it gives 499639 conflicts and 593956 decisions, the phase-4 totals (UNSAT
-set, so the new decision counting adds nothing).
+With both features switched off (`-ccmin-mode=0 -phase-saving=0`), the complete core
+reproduces the VSIDS/Luby/reduceDB search exactly: on uuf100-430 it gives 499639 conflicts
+and 593956 decisions, the VSIDS/Luby/reduceDB totals (UNSAT set, so the new decision
+counting adds nothing).
 
 Minimisation and phase saving cut conflicts by 26.5 % on uf250-1065 and 17.4 % on
-uuf250-1065. (Phase-5 decisions on uf250-1065 include the 100 final `pickBranchLit` calls
+uuf250-1065. (Complete-core decisions on uf250-1065 include the 100 final `pickBranchLit` calls
 of the new counting; on the UNSAT set there are none.)
 
 `scripts/check-satlib.sh` on the random sets (release binary, every verdict checked):
@@ -461,7 +466,7 @@ bench/satlib/uf250-1065: expected sat: pass 100/100, fail 0 (total 68.15s, max 3
 bench/satlib/uuf250-1065: expected unsat: pass 100/100, fail 0 (total 307.61s, max 8.129s: uuf250-087.cnf)
 ```
 
-The slowest instance went from 16.5 s (phase 4, `uuf250-046.cnf`) to 8.1 s.
+The slowest instance went from 16.5 s (VSIDS/Luby/reduceDB, `uuf250-046.cnf`) to 8.1 s.
 
 ### Remaining divergences
 
@@ -474,9 +479,9 @@ The slowest instance went from 16.5 s (phase 4, `uuf250-046.cnf`) to 8.1 s.
   sentinels, and taking each watch list out of its vector with `mem::take` in `propagate`.
   None of this has been measured.
 
-## Phase 6: DRAT proofs
+## DRAT proofs
 
-Phase 6 makes the solver certify its UNSAT answers. A [`ProofSink`](../src/proof.rs) set with
+This change makes the solver certify its UNSAT answers. A [`ProofSink`](../src/proof.rs) set with
 `Solver::set_proof` receives every change to the clause database that a DRAT checker
 needs; `DratWriter` writes them, buffered, to any `std::io::Write`. The command line
 exposes it as `--proof <path>` and `--proof-format text|binary` (default `text`). The
@@ -561,7 +566,7 @@ one about +1 %; the binary proof is 2.2× smaller than the text one and drat-tri
 in two thirds of the time. drat-trim's verification time stays well below the solve time
 (uuf250-1065: 124–186 s against about 330 s).
 
-`scripts/compare-minisat.sh` after this phase still reports identical conflicts,
+`scripts/compare-minisat.sh` after this change still reports identical conflicts,
 decisions and propagations for all of uuf100-430 (1000/1000, 479688 conflicts) and
 flat200-479 (100/100, 76719 conflicts), so the proof code did not change the search.
 
@@ -579,11 +584,11 @@ answer, statistics and model with and without a proof, and the text and binary p
 step by step. When `bench/drat-trim/drat-trim` exists, 164 random proofs and the CLI's
 proofs are also verified with it; otherwise those tests print that they were skipped.
 
-## Phase 7: profile-guided tuning
+## Profile-guided tuning
 
-Phase 6 matched C++ MiniSat 2.2.0 decision for decision but was about 1.4× slower on the
+Before tuning, the solver matched C++ MiniSat 2.2.0 decision for decision but was about 1.4× slower on the
 250-variable sets (uf250-1065: 48.6 s vs 67.5 s; uuf250-1065: 215.7 s vs 302.1 s). Since the
-search is identical, the whole difference is the cost per operation. Phase 7 removes it
+search is identical, the whole difference is the cost per operation. The tuning removes it
 without changing the search: every change below keeps the order of floating-point
 operations, comparisons, clause literals and watchers, and was checked against the C++
 statistics on uuf100-430 and flat200-479 before it was kept.
@@ -600,12 +605,12 @@ statistics on uuf100-430 and flat200-479 before it was kept.
   into `analyze` and `cancelUntil`, so the heap and the VSIDS bump are grouped with
   `analyze` on both sides.
 - **Timing**: a fixed subset of ten uuf250-1065 instances (01, 021, 031, 033, 034, 051,
-  053, 079, 081, 092; 3.9–5.0 s each in phase 6), run sequentially (never in parallel),
+  053, 079, 081, 092; 3.9–5.0 s each before tuning), run sequentially (never in parallel),
   each binary once per instance per round, the order of the binaries rotated on every
   instance so that the runs being compared are seconds apart; 3 rounds. Each run is
   wrapped in `/usr/bin/time -l`, which on Apple Silicon also reports the process's
   **cycles elapsed** and **instructions retired**. The machine was shared with other jobs
-  during part of this phase (load average up to 50), so the primary measure is cycles
+  during part of this work (load average up to 50), so the primary measure is cycles
   (insensitive to time slicing), with instructions as a deterministic second measure; the
   per-round ratio to a reference binary is reported as the median over the rounds. Every
   run's conflicts and propagations are compared between binaries (no mismatch in any run).
@@ -621,7 +626,7 @@ parsing and a sampling artefact (`_dyld_start`, 200–320 samples on some Rust r
 
 uuf250-046 (1,143,882 conflicts):
 
-| function (group) | phase 6 Rust | C++ | phase 7 Rust | C++ (same session) |
+| function (group) | before tuning (Rust) | C++ | tuned (Rust) | C++ (same session) |
 |---|---:|---:|---:|---:|
 | `propagate` | 5192 (76.3 %) | 3608 (72.6 %) | 3663 (67.9 %) | 3487 (72.1 %) |
 | `analyze` + VSIDS bump + heap | 801 (11.8 %) | 795 (16.0 %) | 902 (16.7 %) | 782 (16.2 %) |
@@ -635,7 +640,7 @@ uuf250-046 (1,143,882 conflicts):
 
 uuf250-09 (1,129,424 conflicts):
 
-| function (group) | phase 6 Rust | C++ | phase 7 Rust | C++ (same session) |
+| function (group) | before tuning (Rust) | C++ | tuned (Rust) | C++ (same session) |
 |---|---:|---:|---:|---:|
 | `propagate` | 5665 (77.1 %) | 4350 (73.0 %) | 3356 (70.8 %) | 3498 (73.0 %) |
 | `analyze` + VSIDS bump + heap | 984 (13.4 %) | 942 (15.8 %) | 882 (18.6 %) | 751 (15.7 %) |
@@ -650,7 +655,7 @@ uuf250-09 (1,129,424 conflicts):
 (The first C++ profile of uuf250-09 ran while the machine was busier; its sample total is
 inflated, the shares are not.)
 
-What the phase 6 profile showed: everything outside `propagate` already cost the same as in
+What the profile before tuning showed: everything outside `propagate` already cost the same as in
 C++ (analyze group plus `lit_redundant`: 1020 samples against 1033 on uuf250-046), and
 `propagate` alone accounted for the difference (+1584 of +1839 samples). The disassembly of
 its inner loop showed why:
@@ -664,7 +669,7 @@ its inner loop showed why:
   on every `assigns[..]`, and on `level` / `reason` in the inlined `unchecked_enqueue`;
 - `reason` was `Vec<Option<CRef>>`: an 8-byte store of a tag and the reference.
 
-After phase 7 `propagate` takes slightly *fewer* samples than C++'s and the analyze group
+After tuning, `propagate` takes slightly *fewer* samples than C++'s and the analyze group
 slightly more (the profile build's `#[inline(never)]` on `var_bump_activity` adds a call per
 bumped variable there that the normal build inlines).
 
@@ -693,7 +698,7 @@ Steps C–G3 together: −8.4 % cycles and −25.7 % instructions relative to st
 `Cargo.toml` options, measured one at a time on top of step H (cycles / instructions vs
 H): `codegen-units = 1` +1.0 % / −1.8 %; `lto = "fat"` +1.6 % / −0.5 %; `panic = "abort"`
 −1.2 % / −3.8 %; `codegen-units = 1` + `panic = "abort"` −2.3 % / −7.2 %; all three
-−0.5 % / −6.4 %. On the phase 6 code, in wall time on a quiet machine: `codegen-units = 1`
+−0.5 % / −6.4 %. On the code before tuning, in wall time on a quiet machine: `codegen-units = 1`
 −0.5 %, `lto = "fat"` −0.7 %, `panic = "abort"` −1.6 %, all three −3.7 %. Only
 `codegen-units = 1` with `panic = "abort"` is kept. Tests are unaffected by `panic`
 (cargo builds them with unwinding). `-C target-cpu=native` was not used (the C++ build
@@ -716,9 +721,9 @@ of G1–G3), ten-instance subset, 3 rounds on a quiet machine:
 
 | binary | wall (s) | cycles (10⁹) | instructions (10⁹) |
 |---|---:|---:|---:|
-| phase 6 | 46.77 | 179.6 | 267.0 |
-| phase 7 without the unsafe accesses | 34.33 | 131.2 | 217.3 |
-| phase 7 | 33.41 | 128.1 | 190.0 |
+| before tuning | 46.77 | 179.6 | 267.0 |
+| tuned, without the unsafe accesses | 34.33 | 131.2 | 217.3 |
+| tuned | 33.41 | 128.1 | 190.0 |
 | C++ MiniSat 2.2.0 | 33.36 | 128.0 | 171.3 |
 
 The unsafe accesses are worth 2.7 % of wall time (2.4 % of cycles, 12.5 % of
@@ -737,13 +742,13 @@ instructions); the safe changes give the other 26 %.
   place: that whole group already costs about what C++'s does, and making it unchecked
   could save at most a fraction of its 20 % share.
 
-### Result: comparison with C++ MiniSat 2.2.0 after phase 7
+### Result: comparison with C++ MiniSat 2.2.0 after tuning
 
-`scripts/compare-minisat.sh` on every set, after phase 7 (same machine, load average 4–8
+`scripts/compare-minisat.sh` on every set, after tuning (same machine, load average 4–8
 from other jobs; single sequential runs, C++ and Rust alternating per instance, process
 start-up and parsing included):
 
-| set | instances | answer agreement | identical conflicts / decisions / propagations | conflicts (both) | time C++ (s) | time Rust (s) | Rust / C++ | phase 6 Rust / C++ |
+| set | instances | answer agreement | identical conflicts / decisions / propagations | conflicts (both) | time C++ (s) | time Rust (s) | Rust / C++ | before tuning Rust / C++ |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | uf20-91 | 1000 | 1000 | 1000 | 5691 | 3.222 | 3.305 | 1.026 | 0.996 |
 | uf50-218 | 1000 | 1000 | 1000 | 29026 | 3.188 | 3.232 | 1.014 | 0.976 |
@@ -770,7 +775,7 @@ decisions and propagations):
 | flat200-479 | `-phase-saving=1` | 68149 | 0.848 | 0.873 | 1.030 |
 | flat200-479 | `-rnd-freq=0.05 -rnd-seed=12345 -rnd-init` | 74084 | 0.892 | 0.938 | 1.051 |
 
-On the two 250-variable sets together the ratio goes from 1.39 (phase 6) to **1.004**
+On the two 250-variable sets together the ratio goes from 1.39 (before tuning) to **1.004**
 (273.0 s C++, 274.0 s Rust): within the run-to-run noise, the Rust solver is now as fast as
 the C++ one. The ten-instance subset agrees (wall 33.41 s vs 33.36 s, cycles 128.1 vs
 128.0 × 10⁹). The Rust binary still executes about 11 % more instructions than the C++ one
@@ -780,26 +785,26 @@ memory latency (watch lists and clause headers), not by instruction count.
 
 The small sets take a few milliseconds per instance, so their totals measure process
 start-up and parsing more than the search, and their ratios move by a few percent between
-runs (uf20-91: 0.996 in phase 6, 1.026 now, for the same search). The planning sets total
+runs (uf20-91: 0.996 before tuning, 1.026 now, for the same search). The planning sets total
 0.02–0.1 s.
 
-DRAT proofs after phase 7 (`scripts/check-drat.sh`, 8 parallel jobs):
+DRAT proofs after tuning (`scripts/check-drat.sh`, 8 parallel jobs):
 
 | set | format | UNSAT | VERIFIED | (a) = (b) | solve (a) (s) | solve (b) (s) | drat-trim total (s) | proofs total |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | uuf100-430 | text | 1000 | 1000 | 1000 | 4.42 | 4.92 | 24.64 | 19.5 MiB |
 | uuf250-1065 | binary | 100 | 100 | 100 | 238.85 | 243.01 | 125.94 | 2.14 GiB |
 
-The proofs have the same total and maximum sizes as in phase 6 (the search, hence the lemma
+The proofs have the same total and maximum sizes as before tuning (the search, hence the lemma
 sequence, did not change); the uuf250-1065 solve time with 8 parallel jobs went from 326 s
 to 239 s.
 
-## Phase 8: replaceable components
+## Replaceable components
 
-Phase 8 makes the decision heuristic, the restart policy and the learnt-clause reduction
+This change makes the decision heuristic, the restart policy and the learnt-clause reduction
 policy type parameters of `Solver` and adds VMTF, Glucose restarts and LBD-based
 reduction. The trait design, the comparison of all eight combinations on the SATLIB sets
 and the check that the default combination still matches C++ MiniSat 2.2.0 instance by
-instance (and runs within 1 % of phase 7: +0.7 % cycles on the ten-instance uuf250-1065
+instance (and runs within 1 % of the tuned solver: +0.7 % cycles on the ten-instance uuf250-1065
 subset; Rust / C++ = 1.008 on uf250-1065 and 1.010 on uuf250-1065) are in
 [components.md](components.md).

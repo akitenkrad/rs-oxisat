@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Run rs-minisat with one component combination on every instance of a set,
-# check the answers, and record the search statistics (phase 8, docs/components.md).
+# Run oxisat with one component combination on every instance of a set,
+# check the answers, and record the search statistics (docs/components.md).
 #
 # usage: scripts/compare-components.sh <dir> [-j N] [<solver option> ...]
 #   e.g. scripts/compare-components.sh bench/satlib/uf250-1065 -j 4 -restart=glucose -reduce=lbd
 #
 # For every *.cnf in <dir>, a copy with SATLIB's '%' trailer removed is solved by
-# target/release/rs-minisat (built here) with the given options. A SAT model is
+# target/release/oxisat (built here) with the given options. A SAT model is
 # checked against the CNF by the binary itself (it aborts on a bad model). The
 # answer is compared with the expected one: the C++ MiniSat answer recorded by
 # scripts/compare-minisat.sh in bench/compare/<dir name>.tsv if that file exists,
@@ -39,7 +39,7 @@ done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cargo build --release --quiet --manifest-path "$ROOT/Cargo.toml"
-RS="$ROOT/target/release/rs-minisat"
+RS="$ROOT/target/release/oxisat"
 TIMEOUT="${TIMEOUT:-0}"
 
 name="$(basename "$dir")"

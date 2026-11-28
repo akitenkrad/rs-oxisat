@@ -1,0 +1,85 @@
+<svg width="100%" viewBox="0 0 900 280" xmlns="http://www.w3.org/2000/svg" role="img">
+<title>oxisat — MiniSat 2.2, reimplemented in pure Rust</title>
+<desc>The CDCL loop of oxisat: decide, propagate, conflict, analyze with first-UIP learning, backjump, with swappable branching, restart and reduction components and DRAT proof output.</desc>
+<style>
+  .ts    { font-family: -apple-system, "Helvetica Neue", "Hiragino Sans", sans-serif; font-size: 13px; fill: #444441; }
+  .tl    { font-family: -apple-system, "Helvetica Neue", "Hiragino Sans", sans-serif; font-size: 12px; font-weight: 600; fill: #534AB7; letter-spacing: 2px; }
+  .title { font-family: -apple-system, "Helvetica Neue", "Hiragino Sans", sans-serif; font-size: 40px; font-weight: 600; fill: #2C2C2A; }
+  .glab  { font-family: -apple-system, "Helvetica Neue", "Hiragino Sans", sans-serif; font-size: 10px; font-weight: 600; fill: #5F5E5A; letter-spacing: 1px; }
+  .nt    { font-family: -apple-system, "Helvetica Neue", "Hiragino Sans", sans-serif; font-size: 12px; font-weight: 500; fill: #2C2C2A; text-anchor: middle; }
+  .gray-fill   { fill: #F1EFE8; stroke: #5F5E5A; stroke-width: 0.8; }
+  .purple-fill { fill: #EEEDFE; stroke: #534AB7; stroke-width: 0.8; }
+  .teal-fill   { fill: #E1F5EE; stroke: #0F6E56; stroke-width: 0.8; }
+  .slot  { fill: none; stroke: #0F6E56; stroke-width: 1; stroke-dasharray: 4 3; }
+  .arrd  { stroke: #534AB7; stroke-width: 1.6; fill: none; }
+  .arrt  { stroke: #0F6E56; stroke-width: 1.6; fill: none; }
+  .head  { fill: none; stroke: #534AB7; }
+  .headt { fill: none; stroke: #0F6E56; }
+  @media (prefers-color-scheme: dark) {
+    .ts    { fill: #C7C5BD; }
+    .tl    { fill: #AFA9EC; }
+    .title { fill: #E5E5E2; }
+    .glab  { fill: #B4B2A9; }
+    .nt    { fill: #E5E5E2; }
+    .gray-fill   { fill: #3A3A37; stroke: #8C8B85; }
+    .purple-fill { fill: #534AB7; stroke: #AFA9EC; }
+    .teal-fill   { fill: #0F6E56; stroke: #5DCAA5; }
+    .slot  { stroke: #5DCAA5; }
+    .arrd  { stroke: #AFA9EC; }
+    .arrt  { stroke: #5DCAA5; }
+    .head  { stroke: #AFA9EC; }
+    .headt { stroke: #5DCAA5; }
+  }
+</style>
+<defs>
+<marker id="arrowAccent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+  <path class="head" d="M2 1L8 5L2 9" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+</marker>
+<marker id="arrowTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+  <path class="headt" d="M2 1L8 5L2 9" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+</marker>
+</defs>
+
+<!-- title block (left) -->
+<text class="tl"    x="44" y="92">PURE-RUST CDCL SAT SOLVER</text>
+<text class="title" x="42" y="140">oxisat</text>
+<text class="ts"    x="44" y="174">MiniSat 2.2, reimplemented in pure Rust</text>
+<text class="ts"    x="44" y="196">Same search as C++ MiniSat 2.2.0 · DRAT proofs</text>
+
+<!-- CDCL loop -->
+<text class="glab" x="420" y="44">CDCL LOOP</text>
+<rect class="purple-fill" x="420" y="60"  width="104" height="34" rx="6"/>
+<text class="nt" x="472" y="81">decide</text>
+<rect class="purple-fill" x="560" y="60"  width="104" height="34" rx="6"/>
+<text class="nt" x="612" y="81">propagate</text>
+<rect class="gray-fill"   x="700" y="60"  width="104" height="34" rx="6"/>
+<text class="nt" x="752" y="81">conflict</text>
+<rect class="gray-fill"   x="700" y="132" width="104" height="34" rx="6"/>
+<text class="nt" x="752" y="153">analyze (1UIP)</text>
+<rect class="gray-fill"   x="560" y="132" width="104" height="34" rx="6"/>
+<text class="nt" x="612" y="153">backjump</text>
+
+<path d="M524 77 H556" class="arrd" marker-end="url(#arrowAccent)"/>
+<path d="M664 77 H696" class="arrd" marker-end="url(#arrowAccent)"/>
+<path d="M752 94 V128" class="arrd" marker-end="url(#arrowAccent)"/>
+<path d="M700 149 H668" class="arrd" marker-end="url(#arrowAccent)"/>
+<path d="M560 149 H472 V98" class="arrd" marker-end="url(#arrowAccent)"/>
+
+<!-- DRAT proof output -->
+<rect class="teal-fill" x="826" y="127" width="62" height="44" rx="6"/>
+<text class="nt" x="857" y="146">DRAT</text>
+<text class="nt" x="857" y="162">proof</text>
+<path d="M804 149 H822" class="arrt" marker-end="url(#arrowTeal)"/>
+
+<!-- swappable component slots -->
+<text class="glab" x="420" y="202">SWAPPABLE COMPONENTS</text>
+<rect class="slot" x="420" y="212" width="124" height="44" rx="6"/>
+<text class="glab" x="482" y="229" text-anchor="middle">BRANCHING</text>
+<text class="nt"   x="482" y="246">VSIDS | VMTF</text>
+<rect class="slot" x="560" y="212" width="124" height="44" rx="6"/>
+<text class="glab" x="622" y="229" text-anchor="middle">RESTART</text>
+<text class="nt"   x="622" y="246">Luby | Glucose</text>
+<rect class="slot" x="700" y="212" width="124" height="44" rx="6"/>
+<text class="glab" x="762" y="229" text-anchor="middle">REDUCTION</text>
+<text class="nt"   x="762" y="246">activity | LBD</text>
+</svg>

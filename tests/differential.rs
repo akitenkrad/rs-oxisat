@@ -12,7 +12,7 @@
 mod common;
 
 use common::{SplitMix64, bool_model, load, random_3sat, splr_is_sat};
-use minisat_rs::{SolveResult, check_model, reference};
+use oxisat::{SolveResult, check_model, reference};
 
 /// Base seed; instance `i` uses seed `BASE_SEED + i`, so every instance is
 /// reproducible on its own.

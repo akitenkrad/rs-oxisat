@@ -37,7 +37,7 @@
 //! components are statically dispatched; the default solver searches exactly as
 //! before.
 //!
-//! Setting the environment variable `RS_MINISAT_TRACE=1` when a solver is created
+//! Setting the environment variable `OXISAT_TRACE=1` when a solver is created
 //! makes it print every decision, conflict and learnt clause to stderr (see
 //! [`Solver::with_options`]).
 
@@ -328,11 +328,11 @@ impl std::fmt::Debug for ProofSlot {
 /// [`Solver::with_components`]:
 ///
 /// ```
-/// use minisat_rs::{Glucose, LbdReduction, Solver, SolverOptions, Vsids};
+/// use oxisat::{Glucose, LbdReduction, Solver, SolverOptions, Vsids};
 /// let mut s = Solver::<Vsids, Glucose, LbdReduction>::with_components(SolverOptions::default());
 /// let x = s.new_var();
 /// assert!(s.add_clause(&[x.pos_lit()]));
-/// assert_eq!(s.solve(), minisat_rs::SolveResult::Sat);
+/// assert_eq!(s.solve(), oxisat::SolveResult::Sat);
 /// ```
 ///
 /// The component calls are statically dispatched (no `dyn`), so each combination is
@@ -431,7 +431,7 @@ pub struct Solver<B: BranchHeuristic = Vsids, R: RestartPolicy = Luby, D: Reduct
     lbd_stamp: Vec<u64>,
     lbd_counter: u64,
 
-    /// Print decisions, conflicts and learnt clauses to stderr (`RS_MINISAT_TRACE=1`).
+    /// Print decisions, conflicts and learnt clauses to stderr (`OXISAT_TRACE=1`).
     trace: bool,
 
     /// Where the DRAT proof goes, if anywhere ([`Solver::set_proof`]).
@@ -510,7 +510,7 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
 
     /// A solver with the given options.
     ///
-    /// If the environment variable `RS_MINISAT_TRACE` is `1` at this point, the
+    /// If the environment variable `OXISAT_TRACE` is `1` at this point, the
     /// solver prints one line to stderr per event, for comparing runs:
     ///
     /// - `d <decisions> <level> <lit>`: a decision (DIMACS literal), with the value
@@ -524,7 +524,7 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// and its counterparts). For the default components use [`Solver::new`] or
     /// [`Solver::with_options`], which call this.
     pub fn with_components(opts: SolverOptions) -> Self {
-        let trace = std::env::var_os("RS_MINISAT_TRACE").is_some_and(|v| v == "1");
+        let trace = std::env::var_os("OXISAT_TRACE").is_some_and(|v| v == "1");
         Solver {
             opts,
             ok: true,

@@ -34,7 +34,7 @@ fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cargo build --release --quiet --manifest-path "$ROOT/Cargo.toml"
-BIN="$ROOT/target/release/rs-minisat"
+BIN="$ROOT/target/release/oxisat"
 
 # Runs "$@" with stdout/stderr discarded; prints "<exit code> <wall seconds>".
 timed_run() {

@@ -19,7 +19,7 @@
 mod common;
 
 use common::{SplitMix64, aggressive_options, load_with, random_3sat};
-use minisat_rs::{Cnf, Lit, SolverOptions, reference};
+use oxisat::{Cnf, Lit, SolverOptions, reference};
 
 const BASE_SEED: u64 = 0x1EA2_2026_1127_0000;
 const INSTANCES: u64 = 300;

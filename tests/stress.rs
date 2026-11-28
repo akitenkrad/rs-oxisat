@@ -24,7 +24,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use common::{SplitMix64, aggressive_options, bool_model, load_with, random_3sat, splr_is_sat};
-use minisat_rs::{Cnf, SolveResult, SolverOptions, Stats, check_model, dimacs, reference};
+use oxisat::{Cnf, SolveResult, SolverOptions, Stats, check_model, dimacs, reference};
 
 /// Same instances as `differential_1000_random_3sat`.
 const BASE_SEED: u64 = 0x5EED_2026_1127_0000;

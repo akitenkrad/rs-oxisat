@@ -14,8 +14,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use minisat_rs::dimacs::{self, Cnf};
-use minisat_rs::{SolveResult, Solver, Stats, check_model, reference};
+use oxisat::dimacs::{self, Cnf};
+use oxisat::{SolveResult, Solver, Stats, check_model, reference};
 
 #[derive(Default)]
 struct Totals {
@@ -53,7 +53,7 @@ fn solve_with_solver(cnf: &Cnf) -> (bool, Vec<bool>, Stats) {
         }
     }
     let sat = s.solve() == SolveResult::Sat;
-    let model = s.model().iter().map(|&v| v == minisat_rs::LBool::True).collect();
+    let model = s.model().iter().map(|&v| v == oxisat::LBool::True).collect();
     (sat, model, *s.stats())
 }
 

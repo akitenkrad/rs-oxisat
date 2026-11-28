@@ -16,8 +16,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use minisat_rs::dimacs;
-use minisat_rs::{LBool, SolveResult, Solver, SolverOptions, check_model};
+use oxisat::dimacs;
+use oxisat::{LBool, SolveResult, Solver, SolverOptions, check_model};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

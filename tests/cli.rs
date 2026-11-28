@@ -1,15 +1,15 @@
-//! End-to-end tests of the `rs-minisat` binary: output format and exit codes.
+//! End-to-end tests of the `oxisat` binary: output format and exit codes.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn run_stdin(input: &str) -> (i32, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rs-minisat"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxisat"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn rs-minisat");
+        .expect("spawn oxisat");
     child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
     (out.status.code().unwrap_or(-1), String::from_utf8(out.stdout).unwrap())
@@ -48,7 +48,7 @@ fn parse_error_exits_1() {
 
 #[test]
 fn missing_file_exits_1() {
-    let out = Command::new(env!("CARGO_BIN_EXE_rs-minisat"))
+    let out = Command::new(env!("CARGO_BIN_EXE_oxisat"))
         .arg("/nonexistent/definitely-missing.cnf")
         .output()
         .unwrap();
@@ -94,13 +94,13 @@ fn variables_are_created_as_minisat_main_does() {
 }
 
 fn run_args(args: &[&str], input: &str) -> (i32, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rs-minisat"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxisat"))
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn rs-minisat");
+        .expect("spawn oxisat");
     child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
     (out.status.code().unwrap_or(-1), String::from_utf8(out.stdout).unwrap())
@@ -140,7 +140,7 @@ fn minisat_style_options() {
 }
 
 fn run_cli(args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_rs-minisat")).args(args).output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_oxisat")).args(args).output().unwrap();
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8(out.stdout).unwrap(),

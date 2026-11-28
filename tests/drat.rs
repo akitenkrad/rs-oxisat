@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use common::rup::{self, RupReport};
 use common::{SplitMix64, aggressive_options, bool_model, random_3sat};
-use minisat_rs::{Cnf, DratFormat, DratWriter, ProofSink, SolveResult, Solver, SolverOptions, Stats, check_model, dimacs};
+use oxisat::{Cnf, DratFormat, DratWriter, ProofSink, SolveResult, Solver, SolverOptions, Stats, check_model, dimacs};
 
 /// A `Write` into a shared buffer, so the proof can be read after solving.
 #[derive(Clone, Default)]
@@ -319,12 +319,12 @@ fn write_errors_do_not_change_the_search() {
 struct Counter(Arc<Mutex<(usize, usize, usize)>>);
 
 impl ProofSink for Counter {
-    fn add(&mut self, lits: &[minisat_rs::Lit]) {
+    fn add(&mut self, lits: &[oxisat::Lit]) {
         let mut g = self.0.lock().unwrap();
         g.0 += 1;
         g.2 += lits.is_empty() as usize;
     }
-    fn delete(&mut self, _: &[minisat_rs::Lit]) {
+    fn delete(&mut self, _: &[oxisat::Lit]) {
         self.0.lock().unwrap().1 += 1;
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -439,7 +439,7 @@ fn cli_proof_is_verified_by_drat_trim_if_available() {
     .unwrap();
     for (fmt, args) in [("text", vec!["--proof"]), ("binary", vec!["--proof-format", "binary", "--proof"])] {
         let proof = dir.join(format!("cli-php-{fmt}.drat"));
-        let out = Command::new(env!("CARGO_BIN_EXE_rs-minisat"))
+        let out = Command::new(env!("CARGO_BIN_EXE_oxisat"))
             .args(&args)
             .arg(&proof)
             .arg(&cnf_path)
