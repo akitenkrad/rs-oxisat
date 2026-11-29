@@ -39,12 +39,28 @@ println!("{} conflicts, {} decisions", s.stats().conflicts, s.stats().decisions)
 | `add_clause(&[Lit])` | 節を加える．節集合が UNSAT と分かった時点で `false` を返す．変数はすべて `new_var` で作ってあること（そうでなければ panic する） |
 | `simplify()` | トップレベルの単純化（MiniSat の `simplify`）．UNSAT なら `false` |
 | `solve()` | `SolveResult::Sat` か `SolveResult::Unsat`．決定レベル 0 に戻って返るので，節を加えて再び `solve` を呼べる |
-| `model()` | 最後に成功した `solve` の割り当て．変数で添字づけされる |
+| `solve_with(&[Lit])` | 仮定のもとで解く．仮定はこの呼び出しの間だけ成り立たせるリテラル（MiniSat の `solve(assumps)`）．`solve()` は `solve_with(&[])` と同じ |
+| `conflict()` | `solve_with` が仮定のせいで UNSAT を返した後，節集合から導かれる «仮定の否定» からなる節（MiniSat の `conflict`）．それ以外では空 |
+| `model()` | 最後に成功した `solve` または `solve_with` の割り当て．変数で添字づけされる |
 | `stats()` | `Stats`: 決定，ランダムな決定，伝播，衝突，学習節とそのリテラル，リスタート，削減，削除した学習節，ガベージコレクションの回数（`solve` の呼び出しをまたいで累積する） |
 | `okay()` | ソルバーが UNSAT の状態になったら `false` |
 | `num_vars()`，`num_clauses()`，`num_learnts()`，`learnt_clauses()` | 各種の数と学習節 |
 
-仮定（MiniSat の `solve(assumps)`）は API にありません．
+### 仮定
+
+`solve_with(assumptions)` は，決定ヒューリスティックに問い合わせる前に，仮定を与えられた順に 1 つずつ，それぞれ 1 つの決定レベルで決定します（MiniSat の `solve_`／`search`）．仮定は節集合には加えません．`Sat` を返したとき，モデルはすべての仮定を満たします．仮定のせいで `Unsat` を返したときは，`conflict()` が «仮定の否定» からなる節を持ちます．この節は節集合から導かれ（MiniSat の `analyzeFinal`），節集合はこの節に現れる仮定（全仮定の部分集合．極小とは限らない）と合わせると UNSAT です．このときソルバーは `okay()` のままなので，別の仮定で，あるいは節を加えてから，再び解けます．DRAT 証明に空節は書きません．節集合そのものが UNSAT のときは，`solve()` と同じく `conflict()` は空で，`okay()` は `false` になります．仮定の決定は `stats().decisions` に数えません．
+
+```rust
+use oxisat::{SolveResult, Solver};
+
+let mut s = Solver::new();
+let (a, b, c) = (s.new_var(), s.new_var(), s.new_var());
+s.add_clause(&[a.neg_lit(), b.pos_lit()]); // a → b
+assert_eq!(s.solve_with(&[c.pos_lit(), a.pos_lit(), b.neg_lit()]), SolveResult::Unsat);
+assert_eq!(s.conflict().len(), 2); // ¬a ∨ b．c は要らない
+assert!(s.okay());
+assert_eq!(s.solve_with(&[a.pos_lit()]), SolveResult::Sat); // モデルでは b が真
+```
 
 ### DIMACS ファイルから
 

@@ -43,12 +43,38 @@ The main methods of `Solver`:
 | `add_clause(&[Lit])` | adds a clause; returns `false` once the clause set is known to be UNSAT. Every variable must have been created with `new_var` (otherwise it panics) |
 | `simplify()` | top-level simplification (MiniSat's `simplify`); `false` if UNSAT |
 | `solve()` | `SolveResult::Sat` or `SolveResult::Unsat`. Returns at decision level 0, so clauses can be added and `solve` called again |
-| `model()` | the assignment from the last successful `solve`, indexed by variable |
+| `solve_with(&[Lit])` | solves under assumptions, literals that must hold in this call only (MiniSat's `solve(assumps)`); `solve()` is `solve_with(&[])` |
+| `conflict()` | after `solve_with` returned UNSAT because of the assumptions, a clause of negated assumptions implied by the clause set (MiniSat's `conflict`); empty otherwise |
+| `model()` | the assignment from the last successful `solve` or `solve_with`, indexed by variable |
 | `stats()` | `Stats`: decisions, random decisions, propagations, conflicts, learnt clauses and literals, restarts, reductions, removed learnts, garbage collections (accumulated across `solve` calls) |
 | `okay()` | `false` once the solver is in an UNSAT state |
 | `num_vars()`, `num_clauses()`, `num_learnts()`, `learnt_clauses()` | sizes and the learnt clauses |
 
-Assumptions (MiniSat's `solve(assumps)`) are not part of the API.
+### Assumptions
+
+`solve_with(assumptions)` decides the assumptions first, in order, one decision level
+each, before the decision heuristic is asked (MiniSat's `solve_`/`search`); they are
+not added to the clause set. If it returns `Sat`, the model satisfies every assumption.
+If it returns `Unsat` because of the assumptions, `conflict()` holds a clause made of
+negations of assumptions that the clause set implies (MiniSat's `analyzeFinal`): the
+clause set is UNSAT together with the assumptions it names, a subset of all of them
+that need not be minimal. The solver then stays `okay()`, so it can be called again
+with other assumptions, or after adding clauses, and no empty clause is written to the
+DRAT proof. If the clause set itself is UNSAT, `conflict()` is empty and `okay()`
+becomes `false`, as with `solve()`. Assumption decisions are not counted in
+`stats().decisions`.
+
+```rust
+use oxisat::{SolveResult, Solver};
+
+let mut s = Solver::new();
+let (a, b, c) = (s.new_var(), s.new_var(), s.new_var());
+s.add_clause(&[a.neg_lit(), b.pos_lit()]); // a → b
+assert_eq!(s.solve_with(&[c.pos_lit(), a.pos_lit(), b.neg_lit()]), SolveResult::Unsat);
+assert_eq!(s.conflict().len(), 2); // ¬a ∨ b: c is not needed
+assert!(s.okay());
+assert_eq!(s.solve_with(&[a.pos_lit()]), SolveResult::Sat); // b is true in the model
+```
 
 ### From a DIMACS file
 

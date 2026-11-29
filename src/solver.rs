@@ -343,6 +343,12 @@ pub struct Solver<B: BranchHeuristic = Vsids, R: RestartPolicy = Luby, D: Reduct
     /// `false` once the clause set is known to be UNSAT.
     ok: bool,
     model: Vec<LBool>,
+    /// The assumptions of the current [`Solver::solve_with`] call (MiniSat's
+    /// `assumptions`); empty outside it and for [`Solver::solve`].
+    assumptions: Vec<Lit>,
+    /// MiniSat's `conflict`: after a [`Solver::solve_with`] that was UNSAT because
+    /// of the assumptions, a clause of negated assumptions implied by the clauses.
+    conflict: Vec<Lit>,
     stats: Stats,
 
     // Clause database.
@@ -518,7 +524,9 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// - `c <conflicts> <level>`: a conflict at that decision level;
     /// - `l <bt_level> <lits...>`: the learnt clause (after minimisation, asserting
     ///   literal first) and the backjump level;
-    /// - `r <restarts>`: a restart.
+    /// - `r <restarts>`: a restart;
+    /// - `a <level> <lit>`: an assumption made a decision by [`Solver::solve_with`]
+    ///   (not counted in `stats.decisions`), with the new decision level.
     ///
     /// The components are created from `opts` ([`BranchHeuristic::from_options`]
     /// and its counterparts). For the default components use [`Solver::new`] or
@@ -529,6 +537,8 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
             opts,
             ok: true,
             model: Vec::new(),
+            assumptions: Vec::new(),
+            conflict: Vec::new(),
             stats: Stats::default(),
             ca: ClauseAllocator::new(),
             clauses: Vec::new(),
@@ -746,14 +756,52 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
         }
     }
 
-    /// Solves the clause set added so far (MiniSat's `solve_()` without
-    /// assumptions). Returns at decision level 0, so more clauses can be added and
-    /// `solve` called again.
+    /// Solves the clause set added so far (MiniSat's `solve()`, without
+    /// assumptions); the same as `solve_with(&[])`. Returns at decision level 0, so
+    /// more clauses can be added and `solve` called again.
     pub fn solve(&mut self) -> SolveResult {
+        self.solve_with(&[])
+    }
+
+    /// Solves the clause set under `assumptions`, literals that must all be true
+    /// in the model (MiniSat's `solve(const vec<Lit>& assumps)` and `solve_()`).
+    ///
+    /// The assumptions are decided first, in the given order, one decision level
+    /// each, before the decision heuristic is asked; they are not added to the
+    /// clause set and hold for this call only. Returns at decision level 0.
+    ///
+    /// - `Sat`: [`Solver::model`] satisfies the clauses and every assumption.
+    /// - `Unsat` because of the assumptions: [`Solver::conflict`] is a non-empty
+    ///   clause of negated assumptions, implied by the clauses; the solver stays
+    ///   [`okay`](Solver::okay), so it can be called again (with other
+    ///   assumptions, or after adding clauses). No empty clause goes to the proof.
+    /// - `Unsat` without the assumptions mattering (the clause set itself is
+    ///   UNSAT): `conflict` is empty, `okay()` becomes `false` and the empty clause
+    ///   is written to the proof, as with [`Solver::solve`].
+    ///
+    /// # Panics
+    /// If an assumption refers to a variable not created with [`Solver::new_var`].
+    ///
+    /// ```
+    /// use oxisat::{SolveResult, Solver};
+    /// let mut s = Solver::new();
+    /// let (a, b) = (s.new_var(), s.new_var());
+    /// s.add_clause(&[a.neg_lit(), b.pos_lit()]); // a → b
+    /// assert_eq!(s.solve_with(&[a.pos_lit(), b.neg_lit()]), SolveResult::Unsat);
+    /// assert!(s.conflict().contains(&a.neg_lit()) && s.okay());
+    /// assert_eq!(s.solve_with(&[a.pos_lit()]), SolveResult::Sat);
+    /// ```
+    pub fn solve_with(&mut self, assumptions: &[Lit]) -> SolveResult {
         self.model.clear();
+        self.conflict.clear();
         if !self.ok {
             return SolveResult::Unsat;
         }
+        for l in assumptions {
+            assert!(l.var().index() < self.num_vars(), "assumption {l} uses an undeclared variable");
+        }
+        self.assumptions.clear();
+        self.assumptions.extend_from_slice(assumptions);
 
         self.reduction.solve_start(self.num_clauses());
         self.restart.solve_start();
@@ -772,7 +820,11 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
         };
 
         self.cancel_until(0);
-        if status == SolveResult::Unsat {
+        self.assumptions.clear();
+        // MiniSat: `if (status == l_False && conflict.size() == 0) ok = false;` An
+        // UNSAT answer that depends on the assumptions leaves the solver usable,
+        // and is not a refutation of the clause set, so no empty clause is written.
+        if status == SolveResult::Unsat && self.conflict.is_empty() {
             self.ok = false;
             self.proof_empty_clause();
         }
@@ -783,8 +835,18 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
         status
     }
 
-    /// The satisfying assignment from the last successful [`Solver::solve`],
-    /// indexed by variable. Empty if the last call was UNSAT.
+    /// After a [`Solver::solve_with`] that returned `Unsat` because of the
+    /// assumptions, MiniSat's `conflict`: a clause made of negations of
+    /// assumptions such that the clause set implies it — so the clause set is
+    /// UNSAT together with the assumptions whose negation appears in it (a subset
+    /// of all the assumptions, not necessarily minimal). Empty otherwise, in
+    /// particular when the clause set itself is UNSAT.
+    pub fn conflict(&self) -> &[Lit] {
+        &self.conflict
+    }
+
+    /// The satisfying assignment from the last successful [`Solver::solve`] or
+    /// [`Solver::solve_with`], indexed by variable. Empty if the last call was UNSAT.
     pub fn model(&self) -> &[LBool] {
         &self.model
     }
@@ -1367,6 +1429,42 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
         (out_learnt, bt_level)
     }
 
+    /// MiniSat's `analyzeFinal(p, out_conflict)`. `¬p` is an assumption found
+    /// false, i.e. `p` is true under the current assignment. Fills `conflict` with
+    /// `p` and the negations of the decisions that `p` depends on, found by walking
+    /// the trail back through the reasons; these decisions are all assumptions,
+    /// since the heuristic is not asked before every assumption is decided.
+    /// Level-0 literals are skipped (they follow from the clauses alone), so with
+    /// `p` true at level 0 the conflict is the unit `[p]`.
+    fn analyze_final(&mut self, p: Lit) {
+        self.conflict.clear();
+        self.conflict.push(p);
+        if self.decision_level() == 0 {
+            return;
+        }
+        self.seen[p.var().index()] = true;
+        for i in (self.trail_lim[0]..self.trail.len()).rev() {
+            let x = self.trail[i].var().index();
+            if self.seen[x] {
+                match self.reason[x].get() {
+                    None => {
+                        debug_assert!(self.level[x] > 0);
+                        self.conflict.push(!self.trail[i]);
+                    }
+                    Some(cr) => {
+                        for &q in &self.ca.lits(cr)[1..] {
+                            if self.level[q.var().index()] > 0 {
+                                self.seen[q.var().index()] = true;
+                            }
+                        }
+                    }
+                }
+                self.seen[x] = false;
+            }
+        }
+        self.seen[p.var().index()] = false;
+    }
+
     /// MiniSat's `litRedundant`: checks whether `p` (a literal of the learnt
     /// clause, with a reason) is implied by the other `seen` literals, by a
     /// depth-first walk over reason clauses. `abstract_levels` (the union of
@@ -1625,23 +1723,54 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
                     self.reduce_db();
                 }
 
-                // New variable decision. As MiniSat, `decisions` is incremented before
-                // `pickBranchLit`, so the call that finds a model is counted too.
-                self.stats.decisions += 1;
-                match self.pick_branch_lit() {
-                    None => {
-                        // Model found.
-                        self.model.clone_from(&self.assigns);
-                        return Some(SolveResult::Sat);
-                    }
-                    Some(next) => {
-                        self.new_decision_level();
-                        if self.trace {
-                            eprintln!("d {} {} {}", self.stats.decisions, self.decision_level(), next.to_dimacs());
+                // Perform the user-provided assumptions first (MiniSat's
+                // `while (decisionLevel() < assumptions.size())`): decision level
+                // `i + 1` belongs to `assumptions[i]`. An assumption already true
+                // gets an empty (dummy) level; a false one ends the search with the
+                // final conflict. Without assumptions the loop test is the only work.
+                let mut assumed = None;
+                while self.decision_level() < self.assumptions.len() {
+                    let p = self.assumptions[self.decision_level()];
+                    match self.value(p) {
+                        LBool::True => self.new_decision_level(),
+                        LBool::False => {
+                            self.analyze_final(!p);
+                            return Some(SolveResult::Unsat);
                         }
-                        self.unchecked_enqueue(next, None);
+                        LBool::Undef => {
+                            assumed = Some(p);
+                            break;
+                        }
                     }
                 }
+
+                let next = if let Some(p) = assumed {
+                    self.new_decision_level();
+                    if self.trace {
+                        eprintln!("a {} {}", self.decision_level(), p.to_dimacs());
+                    }
+                    p
+                } else {
+                    // New variable decision. As MiniSat, `decisions` is incremented
+                    // before `pickBranchLit`, so the call that finds a model is
+                    // counted too; assumptions are not counted.
+                    self.stats.decisions += 1;
+                    match self.pick_branch_lit() {
+                        None => {
+                            // Model found.
+                            self.model.clone_from(&self.assigns);
+                            return Some(SolveResult::Sat);
+                        }
+                        Some(next) => {
+                            self.new_decision_level();
+                            if self.trace {
+                                eprintln!("d {} {} {}", self.stats.decisions, self.decision_level(), next.to_dimacs());
+                            }
+                            next
+                        }
+                    }
+                };
+                self.unchecked_enqueue(next, None);
             }
         }
     }

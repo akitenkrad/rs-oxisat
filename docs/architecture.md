@@ -90,6 +90,13 @@ analyze (first UIP, then minimisation by `ccmin_mode`), backjump, store the lear
 clause and enqueue its asserting literal; without a conflict, check for a restart,
 simplify at level 0, reduce the learnt-clause database if due, then decide.
 
+With assumptions (`solve_with`), decision level `i + 1` belongs to assumption `i`: before
+the decision heuristic is asked, the next assumption is decided (or, if already true,
+given an empty level); one found false ends the search with `analyze_final`, which
+walks the trail back through the reasons to the assumptions responsible and builds
+`conflict`. Without assumptions this is a single comparison, so the default search is
+unchanged.
+
 The three component traits are called at fixed points of this loop:
 
 | trait | called from |

@@ -8,6 +8,9 @@
 //! - Answers and statistics must be identical with and without a proof.
 //! - If `bench/drat-trim/drat-trim` exists, some proofs (and the CLI's) are also
 //!   checked with it; otherwise those tests print that they are skipped.
+//! - Under assumptions (`solve_with`): no empty clause for an UNSAT answer
+//!   caused by the assumptions, the lemmas stay sound, and a later refutation of
+//!   the clause set checks as before.
 
 mod common;
 
@@ -18,7 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use common::rup::{self, RupReport};
 use common::{SplitMix64, aggressive_options, bool_model, random_3sat};
-use oxisat::{Cnf, DratFormat, DratWriter, ProofSink, SolveResult, Solver, SolverOptions, Stats, check_model, dimacs};
+use oxisat::{Cnf, DratFormat, DratWriter, ProofSink, SolveResult, Solver, SolverOptions, Stats, check_model, dimacs, reference};
 
 /// A `Write` into a shared buffer, so the proof can be read after solving.
 #[derive(Clone, Default)]
@@ -454,4 +457,138 @@ fn cli_proof_is_verified_by_drat_trim_if_available() {
             assert_verified(&tool, &cnf_path, &proof, &format!("cli {fmt}"));
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Assumptions
+
+/// A solver loaded as in [`run`], with a proof sink in `format`.
+fn load_with_proof(cnf: &Cnf, format: DratFormat) -> (Solver, SharedBuf) {
+    let buf = SharedBuf::default();
+    let mut s = Solver::new();
+    s.set_proof(Box::new(DratWriter::new(buf.clone(), format)));
+    for _ in 0..cnf.num_vars {
+        s.new_var();
+    }
+    for c in &cnf.clauses {
+        s.add_clause(c);
+    }
+    (s, buf)
+}
+
+fn dimacs_lits(lits: &[oxisat::Lit]) -> Vec<i32> {
+    lits.iter().map(|l| l.to_dimacs()).collect()
+}
+
+fn proof_text(steps: &[rup::Step]) -> String {
+    let mut s = String::new();
+    for (del, lits) in steps {
+        if *del {
+            s += "d ";
+        }
+        for l in lits {
+            s += &format!("{l} ");
+        }
+        s += "0\n";
+    }
+    s
+}
+
+/// Under random assumptions, on random 3-SAT at the threshold:
+///
+/// - an UNSAT answer caused by the assumptions writes no empty clause; the
+///   lemmas written so far, then the conflict clause, then the empty clause,
+///   form a valid proof for the CNF plus the assumptions named by the conflict
+///   (as unit clauses), so every lemma is sound and the conflict follows from
+///   them by unit propagation;
+/// - a following `solve()` on the same solver (and proof) ends, if the clause
+///   set is UNSAT, with exactly one empty clause, and the whole proof checks
+///   against the CNF alone (with drat-trim too, if available);
+/// - an UNSAT clause set refuted during `solve_with` itself writes the empty
+///   clause at once, as `solve` does.
+#[test]
+fn assumption_proofs() {
+    let tool = drat_trim();
+    let dir = tmp_dir();
+    let (mut by_assumptions, mut refuted, mut trimmed) = (0, 0, 0);
+    for (i, c) in random_instances(150, 0xA55E_2026_1129_8000) {
+        let mut rng = SplitMix64::new(0xA55E ^ i);
+        let k = 1 + rng.below(6) as usize;
+        let assumptions: Vec<oxisat::Lit> = (0..k)
+            .map(|_| oxisat::Lit::new(oxisat::Var(rng.below(c.num_vars as u64) as u32), rng.coin()))
+            .collect();
+        let cnf_dimacs = c.to_dimacs_vecs();
+        for format in [DratFormat::Text, DratFormat::Binary] {
+            let ctx = format!("instance {i} {format:?}, assumptions {:?}", dimacs_lits(&assumptions));
+            let (mut s, buf) = load_with_proof(&c, format);
+            let res = s.solve_with(&assumptions);
+            let steps = parse(&buf.0.lock().unwrap(), format);
+            if res == SolveResult::Unsat && !s.conflict().is_empty() {
+                assert!(s.okay(), "{ctx}");
+                assert!(
+                    !steps.iter().any(|(del, l)| !del && l.is_empty()),
+                    "{ctx}: empty clause written under assumptions"
+                );
+                let conflict = dimacs_lits(s.conflict());
+                let mut with_core = cnf_dimacs.clone();
+                with_core.extend(conflict.iter().map(|&l| vec![-l]));
+                let mut closed = steps.clone();
+                closed.push((false, conflict.clone()));
+                closed.push((false, Vec::new()));
+                rup::check(c.num_vars, &with_core, &closed).unwrap_or_else(|e| panic!("{ctx}: lemmas + conflict: {e}"));
+                if format == DratFormat::Text
+                    && let Some(tool) = &tool
+                {
+                    let base = dir.join(format!("assume-core-{i}"));
+                    let (cnf_path, proof_path) = (base.with_extension("cnf"), base.with_extension("drat"));
+                    write_cnf(&cnf_path, &with_units(&c, &conflict));
+                    std::fs::write(&proof_path, proof_text(&closed)).unwrap();
+                    assert_verified(tool, &cnf_path, &proof_path, &format!("{ctx}: core"));
+                    let _ = std::fs::remove_file(&proof_path);
+                    let _ = std::fs::remove_file(&cnf_path);
+                    trimmed += 1;
+                }
+                if format == DratFormat::Text {
+                    by_assumptions += 1;
+                }
+                // Then refute (or not) the clause set itself with the same proof.
+                let res = s.solve();
+                assert_eq!(res == SolveResult::Sat, reference::solve(&c).is_some(), "{ctx}: solve() after");
+                if res == SolveResult::Sat {
+                    continue;
+                }
+            } else if res == SolveResult::Sat {
+                assert!(steps.iter().all(|(del, l)| *del || !l.is_empty()), "{ctx}: empty clause on SAT");
+                continue;
+            }
+            // The clause set is UNSAT: one empty clause, last, and the proof checks.
+            assert!(!s.okay() && s.conflict().is_empty(), "{ctx}");
+            let steps = parse(&buf.0.lock().unwrap(), format);
+            assert_eq!(steps.iter().filter(|(del, l)| !del && l.is_empty()).count(), 1, "{ctx}: one empty clause");
+            assert_eq!(steps.last(), Some(&(false, Vec::new())), "{ctx}: the empty clause comes last");
+            rup::check(c.num_vars, &cnf_dimacs, &steps).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            if let Some(tool) = &tool {
+                let base = dir.join(format!("assume-full-{i}-{format:?}"));
+                let (cnf_path, proof_path) = (base.with_extension("cnf"), base.with_extension("drat"));
+                write_cnf(&cnf_path, &c);
+                std::fs::write(&proof_path, &*buf.0.lock().unwrap()).unwrap();
+                assert_verified(tool, &cnf_path, &proof_path, &format!("{ctx}: full"));
+                let _ = std::fs::remove_file(&proof_path);
+                let _ = std::fs::remove_file(&cnf_path);
+                trimmed += 1;
+            }
+            if format == DratFormat::Text {
+                refuted += 1;
+            }
+        }
+    }
+    println!("{by_assumptions} UNSAT under assumptions, {refuted} clause sets refuted; {trimmed} proofs verified by drat-trim");
+    assert!(by_assumptions > 20 && refuted > 20, "degenerate split");
+}
+
+/// `cnf` plus the unit clauses `¬l` for every `l` in `conflict`.
+fn with_units(cnf: &Cnf, conflict: &[i32]) -> Cnf {
+    let mut c = cnf.clone();
+    c.clauses.extend(conflict.iter().map(|&l| vec![oxisat::Lit::from_dimacs(-l).unwrap()]));
+    c
 }
