@@ -16,7 +16,7 @@ oxisat [OPTIONS] [FILE]
 usage: oxisat [OPTIONS] [FILE]
 
 Reads a DIMACS CNF from FILE, or stdin if absent.
-Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 0 = UNKNOWN (budget used up), 1 = error.
+Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 0 = UNKNOWN (a limit was reached), 1 = error.
 
 Proof output:
   --proof <path>, --proof=<path>  write a DRAT proof to <path>
@@ -47,6 +47,11 @@ Components (defaults are MiniSat 2.2's):
 Limits (not in MiniSat's main; prints s UNKNOWN when one is reached):
   -conf-budget=<int64> [0, imax] stop after about this many conflicts (default: none)
   -prop-budget=<int64> [0, imax] stop after about this many propagations (default: none)
+  -time-limit=<double> (0, inf)  stop after this many seconds, wall clock (default: none)
+
+Output:
+  -verb=<int32> [0, 2]         0 = answer only, 1 = statistics, 2 = progress table (default: 1)
+  -stats-json=<path>           write the answer and the statistics as JSON to <path>
 ```
 
 ## 入力
@@ -96,7 +101,64 @@ MiniSat の `core/Main.cc` と同じく，変数はそれまでに現れた最�
 
 ## 制限
 
-`-conf-budget=<n>` と `-prop-budget=<n>` は，およそ `n` 回の衝突，または `n` 回の伝播で探索を止めます（ライブラリの `solve_limited` と `set_conflict_budget`／`set_propagation_budget`．[library.ja.md](library.ja.md#予算つきで解く) を参照）．制限は各決定の前に確かめるので，衝突数の予算を数回分超えることがあります．制限に達したときは，いつもどおり統計を出力した後に `s UNKNOWN` を出力し，終了コードは 0 です．これは MiniSat の `main` が答えの定まらないときにすることと同じです．MiniSat の `main` にはこのオプションはありません（`-cpu-lim` と `-mem-lim` があります）．指定しなければ探索はこれまでどおりの `solve` です．
+`-conf-budget=<n>` と `-prop-budget=<n>` は，およそ `n` 回の衝突，または `n` 回の伝播で探索を止めます（ライブラリの `solve_limited` と `set_conflict_budget`／`set_propagation_budget`．[library.ja.md](library.ja.md#予算つきで解く) を参照）．`-time-limit=<seconds>` は，プログラムの開始からその時間（**壁時計**の時間．読み込みと節の追加を含む）が経った時点で探索を止めます（ライブラリの `set_time_budget` に残り時間を渡します）．制限は各決定の前と各リスタートの後に確かめるので，衝突数の予算を数回分，時間の上限をその間隔の分だけ超えることがあります．制限に達したときは，いつもどおり統計を出力した後に `s UNKNOWN` を出力し，終了コードは 0 です．これは MiniSat の `main` が答えの定まらないときにすることと同じです．これらを指定しなければ探索はこれまでどおりの `solve` です．
+
+MiniSat の `main` には衝突数や伝播数の予算はありません．あるのは `-cpu-lim=<seconds>` と `-mem-lim` で，`-cpu-lim` は `setrlimit` でプロセスの **CPU 時間** を制限し，制限のシグナルが届くと `INDETERMINATE` を出力します．`-time-limit` は代わりに壁時計の時間（`std::time::Instant`）を測るので，プロセスが CPU を待っている時間も数えます．メモリの制限はありません．
+
+## 出力の詳しさ
+
+`-verb=<n>` は出力の量を決めます．MiniSat の `-verb`（`0=silent, 1=some, 2=more`，範囲 [0, 2]）にあたります．
+
+| `-verb` | 出力 |
+|---|---|
+| `0` | 答え（`s` 行と `v` 行）とパーサの警告だけ |
+| `1`（既定） | 統計を `c` 行で出力してから答え．以下に書く出力で，これまでの版から変わらない |
+| `2` | `1` に加えて，解いている間に MiniSat の進捗表を出す |
+
+`-verb=2` では，表は `c parse time` の後，`c components` の前に出ます．各行は MiniSat の行の前に `c ` を付けたもので，出力は SAT competition の形式のままです．MiniSat の `printf` と同じく標準出力に，探索の進みに合わせて 1 行ずつ書きます．探索の開始時に見出しを，衝突 100，250，475，812，…回の後（MiniSat の学習節の上限が増えるたび）に 1 行を，探索の終わりに区切り線を出します．
+
+```text
+c ============================[ Search Statistics ]==============================
+c | Conflicts |          ORIGINAL         |          LEARNT          | Progress |
+c |           |    Vars  Clauses Literals |    Limit  Clauses Lit/Cl |          |
+c ===============================================================================
+c |       100 |     250     1065     3195 |      390      100     13 |  0.002 % |
+c |       250 |     250     1065     3195 |      429      250     13 |  0.002 % |
+c ...
+c ===============================================================================
+```
+
+既定のコンポーネントでは，各行は C++ の MiniSat 2.2.0 が `-verb=1` で出す行と 1 文字違わず同じです（列の意味は [library.ja.md](library.ja.md#進捗表示) を参照）．`-reduce=lbd` では学習節の上限が無いので，`Limit` の列は `-` になります．
+
+MiniSat は既定の verbosity 1 で表を出しますが，oxisat の既定の出力に表はありませんでした．MiniSat の言葉で言えば，既定の出力（`-verb=1`）は MiniSat の verbosity 1 のうち表を除いた統計の部分（探索前の問題の規模と読み込み時間，探索後のカウンタ）にあたり，`-verb=0` は MiniSat の verbosity 0（答えだけ）にあたります．既定の出力を変えないために，表はレベル 2 に移しました．MiniSat 自身のレベル 2 は，コアのソルバーの出力に何も足しません．
+
+## 統計の JSON
+
+`-stats-json=<path>` は，`-verb` によらず，答えと実行の統計を 1 つの JSON オブジェクト（と改行）として `<path>` に書きます．
+
+```json
+{"result":"UNSATISFIABLE","exit_code":20,"variables":42,"clauses":133,"solver_vars":42,
+ "components":"vsids luby activity","conf_budget":null,"prop_budget":null,"time_limit":null,
+ "parse_time":0.000123,"solve_time":0.002772,
+ "stats":{"decisions":2357,"rnd_decisions":0,"propagations":26558,"conflicts":1898,
+          "learnts":1897,"learnt_literals":21178,"max_literals":23950,"tot_literals":21178,
+          "restarts":12,"reduce_dbs":47,"removed_learnts":1838,"gcs":48}}
+```
+
+鳩の巣原理 PHP(7, 6) での例です（ここでは折り返しています．ファイルでは 1 行です）．
+
+| メンバー | 意味 |
+|---|---|
+| `result` | `SATISFIABLE`，`UNSATISFIABLE`，`UNKNOWN` のいずれか |
+| `exit_code` | 10，20，0 のいずれか |
+| `variables`，`clauses` | 入力の変数の数（ヘッダ）と節の数 |
+| `solver_vars` | ソルバーが作った変数の数 |
+| `components` | `c components` 行と同じ |
+| `conf_budget`，`prop_budget`，`time_limit` | 指定した制限．無ければ `null` |
+| `parse_time`，`solve_time` | 秒 |
+| `stats` | ライブラリの `Stats` の全フィールド．名前はフィールド名と同じ（`Stats::to_json`） |
+
+ファイルは答えを出力した後に書きます．書けなかったときはその時点で報告し，終了コードは 1 です．
 
 ## 証明のオプション
 
@@ -109,7 +171,7 @@ drat-trim file.cnf out.drat
 
 ## 出力
 
-統計を `c` 行で出力し，その後に答えを出力します．例:
+統計を `c` 行で出力し，その後に答えを出力します（既定の `-verb=1` のとき）．例:
 
 ```text
 c variables:    3
@@ -146,7 +208,7 @@ v -1 2 -3 0
 | `c gcs` | 節アリーナのガベージコレクションの回数 |
 | `s SATISFIABLE` と `v ... 0` | モデル．1 行約 80 文字で，`0` で終わる |
 | `s UNSATISFIABLE` | モデルが存在しない |
-| `s UNKNOWN` | 先に制限（`-conf-budget`，`-prop-budget`）に達した |
+| `s UNKNOWN` | 先に制限（`-conf-budget`，`-prop-budget`，`-time-limit`）に達した |
 
 モデルはすべて，出力する前に入力に対して検査されます．
 
@@ -157,7 +219,7 @@ v -1 2 -3 0
 | 10 | SATISFIABLE |
 | 20 | UNSATISFIABLE |
 | 0 | UNKNOWN: 制限に達した |
-| 1 | エラー: 不正なオプション，読めない・形式の誤った入力，証明の書き込みの失敗（答えの後に報告） |
+| 1 | エラー: 不正なオプション，読めない・形式の誤った入力，証明または JSON ファイルの書き込みの失敗（答えの後に報告） |
 
 `-h` / `--help` は 0 で終了します．
 

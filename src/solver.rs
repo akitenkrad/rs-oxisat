@@ -43,6 +43,7 @@
 
 use crate::branch::{BranchHeuristic, PickContext, Vsids};
 use crate::clause::{CRef, ClauseAllocator};
+use crate::progress::{Progress, ProgressSink};
 use crate::proof::ProofSink;
 use crate::reduction::{ActivityReduction, ReductionPolicy};
 use crate::restart::{Luby, RestartPolicy};
@@ -50,6 +51,7 @@ use crate::sort::sort_by_lt;
 use crate::types::{LBool, Lit, Var};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// The outcome of [`Solver::solve`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +124,50 @@ pub struct Stats {
     pub removed_learnts: u64,
     /// [`Solver`] only: number of arena garbage collections.
     pub gcs: u64,
+}
+
+impl Stats {
+    /// The statistics as a JSON object, one member per field, named as the field,
+    /// in declaration order: `{"decisions":12,"rnd_decisions":0,...,"gcs":1}`.
+    /// (Written by hand: the crate has no dependencies.)
+    ///
+    /// ```
+    /// let json = oxisat::Stats::default().to_json();
+    /// assert!(json.starts_with("{\"decisions\":0,") && json.ends_with("\"gcs\":0}"));
+    /// ```
+    pub fn to_json(&self) -> String {
+        // Destructured, so that a new field cannot be forgotten here.
+        let Stats {
+            decisions,
+            rnd_decisions,
+            propagations,
+            conflicts,
+            learnts,
+            learnt_literals,
+            max_literals,
+            tot_literals,
+            restarts,
+            reduce_dbs,
+            removed_learnts,
+            gcs,
+        } = *self;
+        let fields: [(&str, u64); 12] = [
+            ("decisions", decisions),
+            ("rnd_decisions", rnd_decisions),
+            ("propagations", propagations),
+            ("conflicts", conflicts),
+            ("learnts", learnts),
+            ("learnt_literals", learnt_literals),
+            ("max_literals", max_literals),
+            ("tot_literals", tot_literals),
+            ("restarts", restarts),
+            ("reduce_dbs", reduce_dbs),
+            ("removed_learnts", removed_learnts),
+            ("gcs", gcs),
+        ];
+        let members: Vec<String> = fields.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
+        format!("{{{}}}", members.join(","))
+    }
 }
 
 /// Tuning parameters, with MiniSat 2.2's defaults (see [`SolverOptions::default`]).
@@ -334,6 +380,74 @@ impl std::fmt::Debug for ProofSlot {
     }
 }
 
+/// The optional progress sink of a [`Solver`]. A clone of a solver has none,
+/// like the proof sink.
+#[derive(Default)]
+struct ProgressSlot(Option<Box<dyn ProgressSink + Send>>);
+
+impl Clone for ProgressSlot {
+    fn clone(&self) -> Self {
+        ProgressSlot(None)
+    }
+}
+
+impl std::fmt::Debug for ProgressSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "Some(<progress sink>)" } else { "None" })
+    }
+}
+
+/// The outcome of [`Solver::minimize_core_limited`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoreResult {
+    /// The clause set is satisfiable under the assumptions.
+    Sat,
+    /// A limit stopped the first call, before the answer was known.
+    Unknown,
+    /// The clause set is UNSAT under the assumptions; `core` is a subset of them
+    /// that is UNSAT too. With `minimal`, removing any one literal of `core` makes
+    /// it satisfiable; without, a limit stopped some of the checks, and the
+    /// literals whose check was stopped were kept.
+    Unsat { core: Vec<Lit>, minimal: bool },
+}
+
+/// The iterator of [`Solver::models`]: one model per step, as one literal per
+/// enumerated variable. Dropping it disables the blocking clauses (see
+/// [`Solver::models`]).
+#[derive(Debug)]
+pub struct Models<'a, B: BranchHeuristic = Vsids, R: RestartPolicy = Luby, D: ReductionPolicy = ActivityReduction> {
+    solver: &'a mut Solver<B, R, D>,
+    assumptions: Vec<Lit>,
+    vars: Vec<Var>,
+    selector: Lit,
+    done: bool,
+}
+
+impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Iterator for Models<'_, B, R, D> {
+    type Item = Vec<Lit>;
+
+    fn next(&mut self) -> Option<Vec<Lit>> {
+        if self.done {
+            return None;
+        }
+        if self.solver.solve_with(&self.assumptions) == SolveResult::Unsat {
+            self.done = true;
+            return None;
+        }
+        let model = self.solver.model();
+        let lits: Vec<Lit> = self.vars.iter().map(|&v| Lit::new(v, model[v.index()] != LBool::True)).collect();
+        let block: Vec<Lit> = lits.iter().map(|&l| !l).collect();
+        self.solver.add_clause_with_selector(self.selector, &block);
+        Some(lits)
+    }
+}
+
+impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Drop for Models<'_, B, R, D> {
+    fn drop(&mut self) {
+        self.solver.release_selector(self.selector);
+    }
+}
+
 /// A SAT solver with MiniSat's incremental-construction interface.
 ///
 /// # Watch-list convention (MiniSat 2.2)
@@ -501,6 +615,17 @@ pub struct Solver<B: BranchHeuristic = Vsids, R: RestartPolicy = Luby, D: Reduct
     propagation_limit: u64,
     /// Raised by an [`InterruptHandle`].
     interrupt: InterruptSlot,
+    /// Wall-clock time one [`Solver::solve_limited`] call may spend; `None` = no limit.
+    time_budget: Option<Duration>,
+    /// When the running `solve_limited` stops (`None`: never).
+    deadline: Option<Instant>,
+
+    /// Where progress reports go, if anywhere ([`Solver::set_progress`]).
+    progress: ProgressSlot,
+    /// The progress schedule (MiniSat's `learntsize_adjust_confl` and
+    /// `learntsize_adjust_cnt`, kept apart from the reduction policy's).
+    progress_confl: f64,
+    progress_cnt: i32,
 }
 
 impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Default for Solver<B, R, D> {
@@ -634,6 +759,11 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
             conflict_limit: u64::MAX,
             propagation_limit: u64::MAX,
             interrupt: InterruptSlot::default(),
+            time_budget: None,
+            deadline: None,
+            progress: ProgressSlot(None),
+            progress_confl: 0.0,
+            progress_cnt: 0,
         }
     }
 
@@ -686,6 +816,64 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// Removes and returns the proof sink (not flushed).
     pub fn take_proof(&mut self) -> Option<Box<dyn ProofSink + Send>> {
         self.proof.0.take()
+    }
+
+    /// Sends progress reports to `sink` (MiniSat's table at `verbosity >= 1`; see
+    /// [`crate::progress`]), replacing any previous sink. Not called for a
+    /// solver without one; the search is the same with or without a sink.
+    ///
+    /// ```
+    /// use oxisat::{ProgressTable, Solver};
+    /// let mut s = Solver::new();
+    /// s.set_progress(Box::new(ProgressTable::new(std::io::stderr(), "")));
+    /// ```
+    pub fn set_progress(&mut self, sink: Box<dyn ProgressSink + Send>) {
+        self.progress.0 = Some(sink);
+    }
+
+    /// Removes and returns the progress sink.
+    pub fn take_progress(&mut self) -> Option<Box<dyn ProgressSink + Send>> {
+        self.progress.0.take()
+    }
+
+    /// Advances the progress schedule after a conflict; reports a row when it
+    /// runs out (MiniSat's `if (--learntsize_adjust_cnt == 0) { ...; printf(...) }`).
+    #[cold]
+    #[inline(never)]
+    fn progress_tick(&mut self) {
+        self.progress_cnt -= 1;
+        if self.progress_cnt != 0 {
+            return;
+        }
+        self.progress_confl *= self.opts.learntsize_adjust_inc;
+        self.progress_cnt = self.progress_confl as i32;
+        let row = Progress {
+            conflicts: self.stats.conflicts,
+            vars: self.decision.iter().filter(|&&d| d).count() - self.trail_lim.first().copied().unwrap_or(self.trail.len()),
+            clauses: self.clauses.len(),
+            clause_literals: self.clauses_literals,
+            learnt_limit: self.reduction.learnt_limit(),
+            learnts: self.learnts.len(),
+            learnt_literals: self.learnts_literals,
+            estimate: self.progress_estimate(),
+        };
+        if let Some(p) = self.progress.0.as_mut() {
+            p.progress(&row);
+        }
+    }
+
+    /// MiniSat's `progressEstimate()`.
+    fn progress_estimate(&self) -> f64 {
+        let n = self.num_vars() as f64;
+        let f = 1.0 / n;
+        let mut progress = 0.0;
+        let dl = self.decision_level();
+        for i in 0..=dl {
+            let beg = if i == 0 { 0 } else { self.trail_lim[i - 1] };
+            let end = if i == dl { self.trail.len() } else { self.trail_lim[i] };
+            progress += f.powi(i as i32) * (end - beg) as f64;
+        }
+        progress / n
     }
 
     /// Writes the empty clause to the proof, once.
@@ -951,7 +1139,10 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     pub fn solve_limited(&mut self, assumptions: &[Lit]) -> Option<SolveResult> {
         self.conflict_limit = self.conflict_budget.map_or(u64::MAX, |b| self.stats.conflicts.saturating_add(b));
         self.propagation_limit = self.propagation_budget.map_or(u64::MAX, |b| self.stats.propagations.saturating_add(b));
-        self.solve_internal::<true>(assumptions)
+        self.deadline = self.time_budget.and_then(|t| Instant::now().checked_add(t));
+        let r = self.solve_internal::<true>(assumptions);
+        self.deadline = None;
+        r
     }
 
     /// Sets the number of conflicts that each later [`Solver::solve_limited`] call
@@ -975,11 +1166,43 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
         self.propagation_budget = budget;
     }
 
-    /// Removes both budgets (MiniSat's `budgetOff()`). The interrupt flag is not
+    /// Sets the wall-clock time that each later [`Solver::solve_limited`] call may
+    /// spend, measured from the start of that call; `None` removes the limit. Not
+    /// in MiniSat (whose `main` limits CPU time with `setrlimit` instead).
+    ///
+    /// The clock ([`Instant`]) is read where the other limits are checked: before
+    /// each decision and after each restart. A long run of conflicts, or one long
+    /// unit propagation, can therefore overshoot the time by that much, and a time
+    /// spent in [`Solver::add_clause`] or [`Solver::simplify`] is not limited.
+    /// [`Solver::solve`] and [`Solver::solve_with`] ignore it.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use oxisat::Solver;
+    /// let mut s = Solver::new();
+    /// // ... add clauses ...
+    /// s.set_time_budget(Some(Duration::from_secs(10)));
+    /// match s.solve_limited(&[]) {
+    ///     Some(result) => println!("{result:?}"),
+    ///     None => println!("timed out"), // call again to go on, with a fresh 10 s
+    /// }
+    /// ```
+    pub fn set_time_budget(&mut self, budget: Option<Duration>) {
+        self.time_budget = budget;
+    }
+
+    /// The time budget per [`Solver::solve_limited`] call.
+    pub fn time_budget(&self) -> Option<Duration> {
+        self.time_budget
+    }
+
+    /// Removes the three budgets: conflicts, propagations and time (MiniSat's
+    /// `budgetOff()`, which has no time budget). The interrupt flag is not
     /// touched.
     pub fn budget_off(&mut self) {
         self.conflict_budget = None;
         self.propagation_budget = None;
+        self.time_budget = None;
     }
 
     /// The conflict budget per [`Solver::solve_limited`] call.
@@ -1007,7 +1230,10 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// MiniSat's `withinBudget()`.
     #[inline]
     fn within_budget(&self) -> bool {
-        !self.interrupt.0.load(Ordering::Relaxed) && self.stats.conflicts < self.conflict_limit && self.stats.propagations < self.propagation_limit
+        !self.interrupt.0.load(Ordering::Relaxed)
+            && self.stats.conflicts < self.conflict_limit
+            && self.stats.propagations < self.propagation_limit
+            && self.deadline.is_none_or(|d| Instant::now() < d)
     }
 
     /// MiniSat's `solve_()`. With `LIMITED`, stops (returning `None`) when
@@ -1027,6 +1253,11 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
 
         self.reduction.solve_start(self.num_clauses());
         self.restart.solve_start();
+        if let Some(p) = self.progress.0.as_mut() {
+            self.progress_confl = self.opts.learntsize_adjust_start_confl as f64;
+            self.progress_cnt = self.progress_confl as i32;
+            p.solve_start();
+        }
         let status = loop {
             self.restart.search_start();
             match self.search::<LIMITED>() {
@@ -1045,6 +1276,9 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
             }
         };
 
+        if let Some(p) = self.progress.0.as_mut() {
+            p.solve_end();
+        }
         self.cancel_until(0);
         self.assumptions.clear();
         // MiniSat: `if (status == l_False && conflict.size() == 0) ok = false;` An
@@ -1133,6 +1367,319 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
             .iter()
             .map(|&cr| self.ca.lits(cr))
             .chain(self.learnt_units.iter().map(std::slice::from_ref))
+    }
+
+    /// The value `lit` is fixed to at decision level 0: `Some(true)` or
+    /// `Some(false)` if the clause set implies `lit` or `¬lit` by what the solver
+    /// has assigned at level 0, `None` otherwise. Not in MiniSat (where
+    /// `value(lit)` between calls gives the same). See [`Solver::fixed_literals`].
+    ///
+    /// # Panics
+    /// If `lit` refers to a variable not created with [`Solver::new_var`].
+    pub fn fixed_value(&self, lit: Lit) -> Option<bool> {
+        assert!(lit.var().index() < self.num_vars(), "literal {lit} uses an undeclared variable");
+        debug_assert_eq!(self.decision_level(), 0);
+        self.value(lit).to_bool()
+    }
+
+    /// The literals assigned at decision level 0, in the order they were assigned
+    /// (the level-0 part of MiniSat's trail). Each one is implied by the clause
+    /// set. Not in MiniSat.
+    ///
+    /// Between calls the solver is always at level 0, and the level-0 assignment
+    /// is closed under unit propagation: [`Solver::add_clause`] assigns a unit
+    /// clause (or a clause that level-0 values shorten to one literal) at once
+    /// and propagates it before returning, and a clause of two or more unassigned
+    /// literals cannot become unit without a later assignment, which is
+    /// propagated in turn. So a unit just added, and everything unit propagation
+    /// derives from it, is visible here at once; there is nothing to propagate
+    /// first.
+    ///
+    /// The set grows, and never shrinks:
+    ///
+    /// - [`Solver::add_clause`]: units and their consequences, as above;
+    /// - [`Solver::solve`], [`Solver::solve_with`], [`Solver::solve_limited`]:
+    ///   learnt unit clauses and their consequences (also when the call was
+    ///   stopped, or UNSAT because of the assumptions). Assumptions and what they
+    ///   imply are never fixed;
+    /// - [`Solver::simplify`] assigns nothing new (it removes clauses satisfied at
+    ///   level 0).
+    ///
+    /// Once [`okay`](Solver::okay) is `false` the clause set is UNSAT, so every
+    /// literal is implied; the list is then only what was assigned before the
+    /// contradiction was found, and should not be relied on.
+    ///
+    /// ```
+    /// use oxisat::Solver;
+    /// let mut s = Solver::new();
+    /// let (a, b, c) = (s.new_var(), s.new_var(), s.new_var());
+    /// s.add_clause(&[a.neg_lit(), b.pos_lit()]); // a → b
+    /// s.add_clause(&[b.neg_lit(), c.neg_lit()]); // b → ¬c
+    /// assert_eq!(s.fixed_value(c.pos_lit()), None);
+    /// s.add_clause(&[a.pos_lit()]); // propagated at once
+    /// assert_eq!(s.fixed_literals(), &[a.pos_lit(), b.pos_lit(), c.neg_lit()]);
+    /// assert_eq!(s.fixed_value(c.pos_lit()), Some(false));
+    /// ```
+    pub fn fixed_literals(&self) -> &[Lit] {
+        let end = self.trail_lim.first().copied().unwrap_or(self.trail.len());
+        &self.trail[..end]
+    }
+
+    /// Creates a selector: a new variable whose positive literal `s` switches the
+    /// clauses added with [`Solver::add_clause_with_selector`] (an activation
+    /// literal). Not in MiniSat; it is the usual MiniSat idiom of a fresh variable
+    /// added negated to the clauses it guards.
+    ///
+    /// - `s` among the assumptions of a call: the guarded clauses hold in that call;
+    /// - `s` not among them: the guarded clauses are free (the solver can satisfy
+    ///   them by setting `s` false), so the call behaves as without them, apart
+    ///   from what the search learns on the way;
+    /// - [`Solver::release_selector`]: adds the unit clause `¬s`, which disables the
+    ///   guarded clauses for good (`simplify` then removes them as satisfied).
+    ///
+    /// A selector must appear only through these methods (negated in clauses,
+    /// positive in assumptions). Then every guarded clause and the final `¬s`
+    /// are RAT on `¬s` (no clause contains `s`), and the methods write them to
+    /// the DRAT proof with `¬s` first, so a proof written by a solver that uses
+    /// selectors still checks against the original CNF.
+    ///
+    /// ```
+    /// use oxisat::{SolveResult, Solver};
+    /// let mut s = Solver::new();
+    /// let x = s.new_var();
+    /// let sel = s.new_selector();
+    /// s.add_clause_with_selector(sel, &[x.pos_lit()]); // x, while sel is assumed
+    /// assert_eq!(s.solve_with(&[sel, x.neg_lit()]), SolveResult::Unsat);
+    /// assert_eq!(s.solve_with(&[x.neg_lit()]), SolveResult::Sat); // not assumed: free
+    /// s.release_selector(sel); // gone for good
+    /// assert_eq!(s.solve_with(&[x.neg_lit()]), SolveResult::Sat);
+    /// ```
+    pub fn new_selector(&mut self) -> Lit {
+        self.new_var().pos_lit()
+    }
+
+    /// Adds the clause `¬selector ∨ lits`: `lits` holds only while `selector` is
+    /// assumed (see [`Solver::new_selector`]). With a proof sink, the clause is
+    /// first written to the proof as a lemma, with `¬selector` first (the RAT
+    /// pivot). Returns as [`Solver::add_clause`].
+    ///
+    /// # Panics
+    /// As [`Solver::add_clause`].
+    pub fn add_clause_with_selector(&mut self, selector: Lit, lits: &[Lit]) -> bool {
+        let mut c = Vec::with_capacity(lits.len() + 1);
+        c.push(!selector);
+        c.extend_from_slice(lits);
+        self.add_lemma(&c)
+    }
+
+    /// Adds the unit clause `¬selector`, disabling for good the clauses guarded
+    /// by `selector` (see [`Solver::new_selector`]); written to the proof first,
+    /// as a RAT lemma. Returns as [`Solver::add_clause`].
+    pub fn release_selector(&mut self, selector: Lit) -> bool {
+        self.add_lemma(&[!selector])
+    }
+
+    /// Adds a clause that the original CNF does not contain but that is RAT on
+    /// its first literal: written to the proof as an addition, then added as by
+    /// [`Solver::add_clause`].
+    fn add_lemma(&mut self, c: &[Lit]) -> bool {
+        for l in c {
+            assert!(l.var().index() < self.num_vars(), "literal {l} uses an undeclared variable");
+        }
+        if self.ok
+            && let Some(p) = self.proof.0.as_mut()
+        {
+            p.add(c);
+        }
+        self.add_clause(c)
+    }
+
+    /// Shrinks the assumptions of an UNSAT call to a minimal UNSAT subset: one
+    /// from which no literal can be removed without the clause set becoming
+    /// satisfiable under the rest (a minimal core — irreducible, not necessarily
+    /// the smallest). Returns `None` if the clause set is satisfiable under
+    /// `assumptions`, and `Some(vec![])` if it is UNSAT without them. Not in
+    /// MiniSat.
+    ///
+    /// The method solves under `assumptions`, takes the assumptions named in
+    /// [`Solver::conflict`] and then removes them one at a time (the deletion
+    /// method): a literal whose removal leaves the rest UNSAT is dropped, and the
+    /// candidates are cut down to the new conflict; one whose removal makes the
+    /// rest SAT is kept, and stays necessary since the core only shrinks. This
+    /// takes at most one [`Solver::solve_with`] call per literal of the first
+    /// conflict, plus one. The literals come back in the order of `assumptions`.
+    ///
+    /// The clause set is not changed (the calls only add learnt clauses);
+    /// afterwards [`Solver::model`] and [`Solver::conflict`] are those of the last
+    /// internal call. [`Solver::minimize_core_limited`] is the version under the
+    /// budgets.
+    ///
+    /// ```
+    /// use oxisat::Solver;
+    /// let mut s = Solver::new();
+    /// let (a, b, c, d) = (s.new_var(), s.new_var(), s.new_var(), s.new_var());
+    /// s.add_clause(&[a.neg_lit(), b.neg_lit()]); // ¬(a ∧ b)
+    /// s.add_clause(&[c.neg_lit(), d.neg_lit()]); // ¬(c ∧ d)
+    /// let core = s.minimize_core(&[a.pos_lit(), b.pos_lit(), c.pos_lit(), d.pos_lit()]).unwrap();
+    /// assert!(core == [a.pos_lit(), b.pos_lit()] || core == [c.pos_lit(), d.pos_lit()]);
+    /// assert_eq!(s.minimize_core(&[a.pos_lit(), c.pos_lit()]), None); // SAT
+    /// ```
+    ///
+    /// # Panics
+    /// As [`Solver::solve_with`].
+    pub fn minimize_core(&mut self, assumptions: &[Lit]) -> Option<Vec<Lit>> {
+        match self.minimize_core_internal::<false>(assumptions) {
+            CoreResult::Sat => None,
+            CoreResult::Unsat { core, minimal } => {
+                debug_assert!(minimal);
+                Some(core)
+            }
+            CoreResult::Unknown => unreachable!("a search without limits always decides"),
+        }
+    }
+
+    /// [`Solver::minimize_core`] with every call made by
+    /// [`Solver::solve_limited`], so that each one is under the budgets and the
+    /// interrupt flag (each call gets the whole budget). Not in MiniSat.
+    ///
+    /// - [`CoreResult::Unknown`]: the first call was stopped;
+    /// - [`CoreResult::Sat`]: satisfiable under `assumptions`;
+    /// - [`CoreResult::Unsat`]: `core` is UNSAT. A literal whose check was stopped
+    ///   is kept, and `minimal` is then `false`; with `minimal` true every check
+    ///   was decided and the core is minimal as with `minimize_core`.
+    pub fn minimize_core_limited(&mut self, assumptions: &[Lit]) -> CoreResult {
+        self.minimize_core_internal::<true>(assumptions)
+    }
+
+    fn minimize_core_internal<const LIMITED: bool>(&mut self, assumptions: &[Lit]) -> CoreResult {
+        let solve = |s: &mut Self, a: &[Lit]| if LIMITED { s.solve_limited(a) } else { Some(s.solve_with(a)) };
+        match solve(self, assumptions) {
+            None => return CoreResult::Unknown,
+            Some(SolveResult::Sat) => return CoreResult::Sat,
+            Some(SolveResult::Unsat) => {}
+        }
+        // The assumptions named by the conflict clause, in the order given (the
+        // conflict holds their negations), without repeats.
+        let in_conflict = |s: &Self, cand: &[Lit]| -> Vec<Lit> {
+            let mut out: Vec<Lit> = Vec::new();
+            for &l in cand {
+                if s.conflict.contains(&!l) && !out.contains(&l) {
+                    out.push(l);
+                }
+            }
+            out
+        };
+        let mut unknown = in_conflict(self, assumptions);
+        let mut necessary: Vec<Lit> = Vec::new();
+        let mut minimal = true;
+        let mut trial = Vec::with_capacity(unknown.len());
+        // Test the candidates from the last; `necessary` are kept.
+        while let Some(x) = unknown.pop() {
+            trial.clear();
+            trial.extend_from_slice(&necessary);
+            trial.extend_from_slice(&unknown);
+            match solve(self, &trial) {
+                Some(SolveResult::Sat) => necessary.push(x),
+                None => {
+                    necessary.push(x);
+                    minimal = false;
+                }
+                Some(SolveResult::Unsat) => {
+                    if self.conflict.is_empty() {
+                        // The clause set itself is UNSAT.
+                        necessary.clear();
+                        unknown.clear();
+                        break;
+                    }
+                    // Every necessary literal is in the new conflict (otherwise
+                    // the core without it would be UNSAT); keep only the
+                    // candidates it names.
+                    let c = &self.conflict;
+                    unknown.retain(|&l| c.contains(&!l));
+                }
+            }
+        }
+        let core = assumptions
+            .iter()
+            .copied()
+            .filter(|l| necessary.contains(l))
+            .fold(Vec::new(), |mut v, l| {
+                if !v.contains(&l) {
+                    v.push(l);
+                }
+                v
+            });
+        CoreResult::Unsat { core, minimal }
+    }
+
+    /// Enumerates the models of the clause set under `assumptions`, distinct on
+    /// the variables of `projection` (`None`: every variable that exists when the
+    /// enumeration starts), up to `limit` of them (`None`: all). Each model is
+    /// returned as one literal per variable, true in the model: the literals of
+    /// `projection` in its order, or of every variable in index order. Not in
+    /// MiniSat. See [`Solver::models`] for the iterator this collects and for how
+    /// the solver is left.
+    ///
+    /// ```
+    /// use oxisat::Solver;
+    /// let mut s = Solver::new();
+    /// let (a, b, c) = (s.new_var(), s.new_var(), s.new_var());
+    /// s.add_clause(&[a.pos_lit(), b.pos_lit()]); // a ∨ b
+    /// assert_eq!(s.enumerate_models(&[], Some(&[a, b]), None).len(), 3);
+    /// assert_eq!(s.enumerate_models(&[], None, None).len(), 6); // c is free
+    /// assert_eq!(s.enumerate_models(&[c.pos_lit()], None, Some(2)).len(), 2);
+    /// assert_eq!(s.enumerate_models(&[], Some(&[a, b]), None).len(), 3); // as before
+    /// ```
+    pub fn enumerate_models(&mut self, assumptions: &[Lit], projection: Option<&[Var]>, limit: Option<usize>) -> Vec<Vec<Lit>> {
+        let it = self.models(assumptions, projection);
+        match limit {
+            Some(n) => it.take(n).collect(),
+            None => it.collect(),
+        }
+    }
+
+    /// An iterator over the models of the clause set under `assumptions`,
+    /// distinct on the variables of `projection` (see
+    /// [`Solver::enumerate_models`] for the shape of each item). Not in MiniSat.
+    ///
+    /// Each step is a [`Solver::solve_with`] call; after a model, a blocking
+    /// clause — the negation of the model on the projected variables — is added,
+    /// guarded by a selector `a` created for this enumeration
+    /// ([`Solver::new_selector`]): the clause is `¬a ∨ block`, and every call
+    /// assumes `a` after `assumptions`. The iterator ends when the call is UNSAT.
+    /// When it is dropped (exhausted or not), `¬a` is added
+    /// ([`Solver::release_selector`]), which disables every blocking clause: the
+    /// solver again has the solutions it had before, on the original variables,
+    /// and keeps the clauses it learnt. With a proof sink, the blocking clauses
+    /// and `¬a` are written as RAT lemmas (`¬a` first), so an UNSAT answer found
+    /// afterwards still has a proof that checks against the original CNF.
+    ///
+    /// The enumeration creates one variable (`a`), fixed false at the end; the
+    /// variables created later, and the models of a later enumeration without a
+    /// projection, include it. If the clause set itself is UNSAT, the iterator
+    /// is empty and the solver stays not [`okay`](Solver::okay).
+    ///
+    /// # Panics
+    /// If an assumption or a projected variable was not created with
+    /// [`Solver::new_var`].
+    pub fn models<'a>(&'a mut self, assumptions: &[Lit], projection: Option<&[Var]>) -> Models<'a, B, R, D> {
+        for v in projection.unwrap_or(&[]) {
+            assert!(v.index() < self.num_vars(), "projected variable {v} was not created");
+        }
+        let vars: Vec<Var> = match projection {
+            Some(p) => p.to_vec(),
+            None => (0..self.num_vars() as u32).map(Var).collect(),
+        };
+        let selector = self.new_selector();
+        let mut assumptions = assumptions.to_vec();
+        assumptions.push(selector);
+        Models {
+            solver: self,
+            assumptions,
+            vars,
+            selector,
+            done: false,
+        }
     }
 
     /// MiniSat's `simplify()`: at decision level 0, propagates, then (unless
@@ -1971,6 +2518,9 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
                 self.branch.conflict_done(&self.assigns);
                 self.reduction.conflict_done();
                 self.restart.on_conflict(lbd, trail_len, self.stats.conflicts);
+                if self.progress.0.is_some() {
+                    self.progress_tick();
+                }
             } else {
                 // NO CONFLICT
                 if self.restart.should_restart() || (LIMITED && !self.within_budget()) {

@@ -14,13 +14,14 @@ references), the data layout differs but the order of operations is kept.
 | `types` | `Var`, `Lit`, `LBool` | `core/SolverTypes.h` |
 | `dimacs` | DIMACS CNF parser, `Cnf`, warnings and errors | `core/Dimacs.h` |
 | `clause` | the clause arena `ClauseAllocator`, `CRef` | `ClauseAllocator` in `core/SolverTypes.h`, `mtl/Alloc.h` |
-| `solver` | `Solver`, `SolverOptions`, `Stats`; propagation, analysis, search, reduction, simplification, garbage collection | `core/Solver.h`, `core/Solver.cc` |
+| `solver` | `Solver`, `SolverOptions`, `Stats`, `CoreResult`, `Models`; propagation, analysis, search, reduction, simplification, garbage collection; the extensions built on them (fixed values, selectors, minimal cores, model enumeration) | `core/Solver.h`, `core/Solver.cc` |
 | `heap` | binary heap of variables ordered by activity | `mtl/Heap.h` |
 | `sort` | MiniSat's own sort (selection sort, then quicksort) | `mtl/Sort.h` |
 | `branch` | `BranchHeuristic`, `Vsids`, `Vmtf` | VSIDS parts of `core/Solver.cc` |
 | `restart` | `RestartPolicy`, `Luby`, `Glucose` | restart loop of `Solver::solve_` |
 | `reduction` | `ReductionPolicy`, `ActivityReduction`, `LbdReduction` | `reduceDB` and clause activity |
 | `proof` | `ProofSink`, `DratWriter`, `DratFormat` | (MiniSat's DRUP patch) |
+| `progress` | `ProgressSink`, `ProgressTable`, `Progress` | the `verbosity >= 1` table of `Solver::solve_` / `search` |
 | `check` | `check_model` | |
 | `reference` | naive DPLL, kept as a test oracle | |
 | `main.rs` | the `oxisat` binary | `core/Main.cc` |

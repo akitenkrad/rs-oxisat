@@ -18,7 +18,7 @@ solves it and prints the result in SAT-competition format. Build it with
 usage: oxisat [OPTIONS] [FILE]
 
 Reads a DIMACS CNF from FILE, or stdin if absent.
-Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 0 = UNKNOWN (budget used up), 1 = error.
+Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 0 = UNKNOWN (a limit was reached), 1 = error.
 
 Proof output:
   --proof <path>, --proof=<path>  write a DRAT proof to <path>
@@ -49,6 +49,11 @@ Components (defaults are MiniSat 2.2's):
 Limits (not in MiniSat's main; prints s UNKNOWN when one is reached):
   -conf-budget=<int64> [0, imax] stop after about this many conflicts (default: none)
   -prop-budget=<int64> [0, imax] stop after about this many propagations (default: none)
+  -time-limit=<double> (0, inf)  stop after this many seconds, wall clock (default: none)
+
+Output:
+  -verb=<int32> [0, 2]         0 = answer only, 1 = statistics, 2 = progress table (default: 1)
+  -stats-json=<path>           write the answer and the statistics as JSON to <path>
 ```
 
 ## Input
@@ -112,12 +117,91 @@ separately compiled (monomorphised) solver.
 
 `-conf-budget=<n>` and `-prop-budget=<n>` stop the search after about `n` conflicts or
 `n` propagations (the library's `solve_limited` with `set_conflict_budget` /
-`set_propagation_budget`; see [library.md](library.md#limited-solving)). The limits are
-checked before each decision, so the search may overshoot a conflict budget by a few
-conflicts. When a limit is reached the statistics are printed as usual, followed by
-`s UNKNOWN`, and the exit code is 0, as MiniSat's `main` does for an indeterminate
-answer. MiniSat's `main` has no such options (it has `-cpu-lim` and `-mem-lim`).
-Without them the search is the plain `solve`, unchanged.
+`set_propagation_budget`; see [library.md](library.md#limited-solving)).
+`-time-limit=<seconds>` stops it once that much **wall-clock** time has passed since the
+program started (parsing and loading the clauses included; the library's
+`set_time_budget` is given what is left). The limits are checked before each decision
+and after each restart, so the search may overshoot a conflict budget by a few
+conflicts, and a time limit by the length of one such stretch. When a limit is reached
+the statistics are printed as usual, followed by `s UNKNOWN`, and the exit code is 0,
+as MiniSat's `main` does for an indeterminate answer. Without these options the search
+is the plain `solve`, unchanged.
+
+MiniSat's `main` has no conflict or propagation budget. It has `-cpu-lim=<seconds>`,
+which limits the **CPU time** of the process with `setrlimit` and prints
+`INDETERMINATE` when the limit's signal arrives, and `-mem-lim`. `-time-limit` measures
+wall-clock time instead (`std::time::Instant`), which also counts time the process
+spends waiting for the CPU; there is no memory limit.
+
+## Verbosity
+
+`-verb=<n>` sets how much is printed, as MiniSat's `-verb` (`0=silent, 1=some,
+2=more`, range [0, 2]):
+
+| `-verb` | output |
+|---|---|
+| `0` | the answer only (`s` and `v` lines), and parser warnings |
+| `1` (default) | the statistics as `c` lines, then the answer: the output described below, unchanged from earlier versions |
+| `2` | as `1`, plus MiniSat's progress table while solving |
+
+With `-verb=2` the table comes after `c parse time` and before `c components`, and each
+line is MiniSat's line preceded by `c `, so that the output stays in SAT-competition
+format. It is written to standard output, where MiniSat's `printf` writes it, one line
+at a time as the search goes. The header is printed when the search starts, a row after
+conflicts 100, 250, 475, 812, ... (whenever MiniSat's learnt-clause limit grows), and
+the closing rule when the search ends:
+
+```text
+c ============================[ Search Statistics ]==============================
+c | Conflicts |          ORIGINAL         |          LEARNT          | Progress |
+c |           |    Vars  Clauses Literals |    Limit  Clauses Lit/Cl |          |
+c ===============================================================================
+c |       100 |     250     1065     3195 |      390      100     13 |  0.002 % |
+c |       250 |     250     1065     3195 |      429      250     13 |  0.002 % |
+c ...
+c ===============================================================================
+```
+
+The rows are those of C++ MiniSat 2.2.0 at `-verb=1`, character for character, with the
+default components (the columns are described in [library.md](library.md#progress-reports)).
+With `-reduce=lbd` there is no learnt-clause limit, and the `Limit` column shows `-`.
+
+MiniSat prints its table at verbosity 1, its default; oxisat's default output never had
+it. In MiniSat's terms the default output (`-verb=1`) corresponds to the statistics part
+of MiniSat's verbosity 1 (problem size and parse time before the search, the counters
+after it) without the table, and `-verb=0` to MiniSat's verbosity 0 (the answer only).
+To keep the default output as it was, the table moved to level 2. MiniSat's own level 2
+adds nothing to the core solver's output.
+
+## Statistics as JSON
+
+`-stats-json=<path>` writes the answer and the statistics of the run to `<path>` as one
+JSON object (and a newline), whatever `-verb` is:
+
+```json
+{"result":"UNSATISFIABLE","exit_code":20,"variables":42,"clauses":133,"solver_vars":42,
+ "components":"vsids luby activity","conf_budget":null,"prop_budget":null,"time_limit":null,
+ "parse_time":0.000123,"solve_time":0.002772,
+ "stats":{"decisions":2357,"rnd_decisions":0,"propagations":26558,"conflicts":1898,
+          "learnts":1897,"learnt_literals":21178,"max_literals":23950,"tot_literals":21178,
+          "restarts":12,"reduce_dbs":47,"removed_learnts":1838,"gcs":48}}
+```
+
+For the pigeonhole formula PHP(7, 6) (wrapped here; the file has it on one line).
+
+| member | meaning |
+|---|---|
+| `result` | `SATISFIABLE`, `UNSATISFIABLE` or `UNKNOWN` |
+| `exit_code` | 10, 20 or 0 |
+| `variables`, `clauses` | the input's variable count (header) and clause count |
+| `solver_vars` | variables created by the solver |
+| `components` | as the `c components` line |
+| `conf_budget`, `prop_budget`, `time_limit` | the limits given, or `null` |
+| `parse_time`, `solve_time` | seconds |
+| `stats` | every field of the library's `Stats`, named as the field (`Stats::to_json`) |
+
+The file is written after the answer is printed; a failure to write it is reported then,
+and the exit code is 1.
 
 ## Proof options
 
@@ -135,7 +219,7 @@ drat-trim file.cnf out.drat
 
 ## Output
 
-Statistics are printed as `c` lines, then the answer. For example:
+Statistics are printed as `c` lines, then the answer (with the default `-verb=1`). For example:
 
 ```text
 c variables:    3
@@ -172,7 +256,7 @@ v -1 2 -3 0
 | `c gcs` | garbage collections of the clause arena |
 | `s SATISFIABLE` + `v ... 0` | a model, in lines of about 80 characters, ending with `0` |
 | `s UNSATISFIABLE` | no model exists |
-| `s UNKNOWN` | a limit (`-conf-budget`, `-prop-budget`) was reached first |
+| `s UNKNOWN` | a limit (`-conf-budget`, `-prop-budget`, `-time-limit`) was reached first |
 
 Every model is checked against the input before it is printed.
 
@@ -183,7 +267,7 @@ Every model is checked against the input before it is printed.
 | 10 | SATISFIABLE |
 | 20 | UNSATISFIABLE |
 | 0 | UNKNOWN: a limit was reached |
-| 1 | error: bad option, unreadable or malformed input, or a failure to write the proof (reported after the answer) |
+| 1 | error: bad option, unreadable or malformed input, or a failure to write the proof or the JSON file (reported after the answer) |
 
 `-h` / `--help` exits with 0.
 

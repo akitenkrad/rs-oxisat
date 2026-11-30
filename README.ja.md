@@ -35,8 +35,8 @@ assert_eq!(s.solve(), SolveResult::Sat);
 
 ## ドキュメント
 
-- [コマンドライン](docs/cli.ja.md): すべてのオプション，出力行，終了コード
-- [ライブラリ](docs/library.ja.md): `Solver`，`SolverOptions`，仮定，予算つき解法とヒューリスティックの初期化，証明，コンポーネントの選び方
+- [コマンドライン](docs/cli.ja.md): すべてのオプション，出力行，出力の詳しさ，統計の JSON，終了コード
+- [ライブラリ](docs/library.ja.md): `Solver`，`SolverOptions`，仮定，予算つき解法（衝突・伝播・時間）とヒューリスティックの初期化，確定した値，選択変数，極小コアとモデルの列挙，証明，進捗表示，コンポーネントの選び方
 - [アーキテクチャ](docs/architecture.ja.md): モジュール構成，節アリーナ，監視リテラル，コンポーネントの呼び出し点，unsafe コード
 - [コンポーネント](docs/components.ja.md): 3 つのトレイト，その実装と比較
 - [検証](docs/verification.ja.md): テスト，C++ 版 MiniSat との一致，DRAT の検査

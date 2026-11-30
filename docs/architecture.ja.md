@@ -11,13 +11,14 @@ oxisat は MiniSat 2.2 の `core/Solver.cc` の構成に関数単位で沿って
 | `types` | `Var`，`Lit`，`LBool` | `core/SolverTypes.h` |
 | `dimacs` | DIMACS CNF のパーサ，`Cnf`，警告とエラー | `core/Dimacs.h` |
 | `clause` | 節アリーナ `ClauseAllocator`，`CRef` | `core/SolverTypes.h` の `ClauseAllocator`，`mtl/Alloc.h` |
-| `solver` | `Solver`，`SolverOptions`，`Stats`．伝播，解析，探索，削減，単純化，ガベージコレクション | `core/Solver.h`，`core/Solver.cc` |
+| `solver` | `Solver`，`SolverOptions`，`Stats`，`CoreResult`，`Models`．伝播，解析，探索，削減，単純化，ガベージコレクションと，その上に作った拡張（確定した値，選択変数，極小コア，モデルの列挙） | `core/Solver.h`，`core/Solver.cc` |
 | `heap` | 活性度で順序づけた変数の二分ヒープ | `mtl/Heap.h` |
 | `sort` | MiniSat 独自のソート（選択ソート，次いでクイックソート） | `mtl/Sort.h` |
 | `branch` | `BranchHeuristic`，`Vsids`，`Vmtf` | `core/Solver.cc` の VSIDS の部分 |
 | `restart` | `RestartPolicy`，`Luby`，`Glucose` | `Solver::solve_` のリスタートのループ |
 | `reduction` | `ReductionPolicy`，`ActivityReduction`，`LbdReduction` | `reduceDB` と節の活性度 |
 | `proof` | `ProofSink`，`DratWriter`，`DratFormat` | （MiniSat の DRUP パッチ） |
+| `progress` | `ProgressSink`，`ProgressTable`，`Progress` | `Solver::solve_`／`search` の `verbosity >= 1` の表 |
 | `check` | `check_model` | |
 | `reference` | テストの基準として残している素朴な DPLL | |
 | `main.rs` | `oxisat` バイナリ | `core/Main.cc` |

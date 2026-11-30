@@ -6,6 +6,8 @@
 //! - A stop writes no empty clause to the proof; a refutation finished by later
 //!   calls is a valid proof (forward RUP checker, and drat-trim if available).
 //! - The interrupt flag stops a call from another thread.
+//! - A time budget (`set_time_budget`) stops a call after that much wall-clock
+//!   time, and the search goes on with the next call.
 //! - Without limits, `solve_limited` is `solve_with`: same answers and statistics.
 
 mod common;
@@ -342,5 +344,53 @@ fn stops_write_no_empty_clause_and_the_finished_proof_checks() {
                 let _ = std::fs::remove_file(&cnf_path);
             }
         }
+    }
+}
+
+#[test]
+fn time_budget_stops_and_the_search_goes_on() {
+    // PHP(10, 9) takes about a second: 30 ms is not enough.
+    let mut s = load(&pigeonhole(10, 9), SolverOptions::default());
+    s.set_time_budget(Some(Duration::from_millis(30)));
+    assert_eq!(s.time_budget(), Some(Duration::from_millis(30)));
+    let t = std::time::Instant::now();
+    assert_eq!(s.solve_limited(&[]), None);
+    let took = t.elapsed();
+    assert!(took >= Duration::from_millis(30), "stopped early: {took:?}");
+    assert!(took < Duration::from_secs(2), "stopped late: {took:?}");
+    assert!(s.okay() && s.model().is_empty());
+
+    // PHP(9, 8) in 10 ms slices: stopped several times, then UNSAT, with the
+    // statistics of the work done.
+    let mut s = load(&pigeonhole(9, 8), SolverOptions::default());
+    s.set_time_budget(Some(Duration::from_millis(10)));
+    let (r, stops) = solve_in_slices(&mut s, &[], "php9-8 time");
+    assert_eq!(r, SolveResult::Unsat);
+    assert!(stops > 0, "never stopped");
+
+    // A zero budget stops at the first check, before any decision.
+    let cnf = random_3sat(100, 426, 0x7173_2026);
+    let mut s = load(&cnf, SolverOptions::default());
+    s.set_time_budget(Some(Duration::ZERO));
+    assert_eq!(s.solve_limited(&[]), None);
+    assert_eq!(s.stats().decisions, 0);
+    // `solve_with` ignores the time budget; `budget_off` removes it.
+    let expected = reference::solve(&cnf).is_some();
+    assert_eq!(s.solve_with(&[]) == SolveResult::Sat, expected);
+    s.budget_off();
+    assert_eq!(s.time_budget(), None);
+    assert_eq!(s.solve_limited(&[]).map(|r| r == SolveResult::Sat), Some(expected));
+}
+
+#[test]
+fn time_budget_without_a_stop_is_solve_with() {
+    let mut rng = SplitMix64::new(0x7173_0002);
+    for _ in 0..20 {
+        let cnf = random_3sat(50, 213, rng.next_u64());
+        let mut a = load(&cnf, SolverOptions::default());
+        let mut b = load(&cnf, SolverOptions::default());
+        b.set_time_budget(Some(Duration::from_secs(3600)));
+        assert_eq!(Some(a.solve()), b.solve_limited(&[]));
+        assert_eq!(a.stats(), b.stats());
     }
 }

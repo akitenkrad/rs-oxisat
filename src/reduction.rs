@@ -62,6 +62,13 @@ pub trait ReductionPolicy: Clone + Debug {
     /// Whether the clause at position `i` of the `n` sorted learnt clauses is to
     /// be removed, if it is not locked.
     fn removable(&self, ca: &ClauseAllocator, cr: CRef, i: usize, n: usize) -> bool;
+
+    /// The current limit on stored learnt clauses, if the policy has one
+    /// (MiniSat's `max_learnts`). Only read for progress reports
+    /// ([`crate::progress`]); the default is `None`.
+    fn learnt_limit(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// MiniSat's clause activity: `cla_inc` is added to a learnt clause's activity
@@ -205,6 +212,10 @@ impl ReductionPolicy for ActivityReduction {
     #[inline]
     fn removable(&self, ca: &ClauseAllocator, cr: CRef, i: usize, n: usize) -> bool {
         ca.size(cr) > 2 && (i < n / 2 || (ca.activity(cr) as f64) < self.extra_lim)
+    }
+
+    fn learnt_limit(&self) -> Option<f64> {
+        Some(self.max_learnts)
     }
 }
 

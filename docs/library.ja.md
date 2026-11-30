@@ -43,8 +43,13 @@ println!("{} conflicts, {} decisions", s.stats().conflicts, s.stats().decisions)
 | `solve_limited(&[Lit])` | 衝突数の予算・伝播数の予算・中断フラグのもとでの `solve_with`．制限で止まったら `None`（MiniSat の `solveLimited`）．[予算つきで解く](#予算つきで解く) を参照 |
 | `reset_heuristic()`，`reset_phases()` | 学習節を残したまま，決定ヒューリスティックのスコア，または保存した位相を忘れる（MiniSat には無い）．[独立な問い合わせ](#1-つのソルバーに独立な問い合わせを投げる) を参照 |
 | `conflict()` | `solve_with` が仮定のせいで UNSAT を返した後，節集合から導かれる «仮定の否定» からなる節（MiniSat の `conflict`）．それ以外では空 |
+| `fixed_value(Lit)`，`fixed_literals()` | 決定レベル 0 で確定した値（MiniSat には無い）．[レベル 0 で確定した値](#レベル-0-で確定した値) を参照 |
+| `new_selector()`，`add_clause_with_selector(s, &[Lit])`，`release_selector(s)` | 選択変数を仮定している間だけ成り立ち，後から恒久的に無効にできる節（MiniSat には無い）．[選択変数](#選択変数) を参照 |
+| `minimize_core(&[Lit])`，`minimize_core_limited(&[Lit])` | 仮定のうち極小の UNSAT な部分集合（MiniSat には無い）．[極小コア](#極小コア) を参照 |
+| `enumerate_models(&[Lit], projection, limit)`，`models(&[Lit], projection)` | 阻止節によるモデルの列挙．射影も指定できる（MiniSat には無い）．[モデルの列挙](#モデルの列挙) を参照 |
 | `model()` | 最後に成功した `solve` または `solve_with` の割り当て．変数で添字づけされる |
-| `stats()` | `Stats`: 決定，ランダムな決定，伝播，衝突，学習節とそのリテラル，リスタート，削減，削除した学習節，ガベージコレクションの回数（`solve` の呼び出しをまたいで累積する） |
+| `stats()` | `Stats`: 決定，ランダムな決定，伝播，衝突，学習節とそのリテラル，リスタート，削減，削除した学習節，ガベージコレクションの回数（`solve` の呼び出しをまたいで累積する）．`Stats::to_json()` で JSON にできる |
+| `set_progress(sink)` | 探索中の進捗報告．MiniSat の `-verb=1` の表にあたる．[進捗表示](#進捗表示) を参照 |
 | `okay()` | ソルバーが UNSAT の状態になったら `false` |
 | `num_vars()`，`num_clauses()`，`num_learnts()`，`learnt_clauses()` | 各種の数と学習節 |
 
@@ -93,25 +98,28 @@ fn independent_queries(s: &mut Solver, queries: &[Lit]) -> Vec<SolveResult> {
 
 ### 予算つきで解く
 
-`solve_limited(&assumptions)` は，次の 3 つの制限のもとでの `solve_with` です．どれも既定では無効です．
+`solve_limited(&assumptions)` は，次の 4 つの制限のもとでの `solve_with` です．どれも既定では無効です．
 
 | メソッド | 意味 | MiniSat |
 |---|---|---|
 | `set_conflict_budget(Option<u64>)` | `solve_limited` の 1 回の呼び出しで使ってよい衝突数．`None` は無制限 | `setConfBudget` |
 | `set_propagation_budget(Option<u64>)` | 1 回の呼び出しで使ってよい伝播数（`Stats::propagations` の数え方） | `setPropBudget` |
-| `budget_off()` | 両方の予算を `None` にする | `budgetOff` |
-| `conflict_budget()`，`propagation_budget()` | 現在の予算 | |
+| `set_time_budget(Option<Duration>)` | 1 回の呼び出しで使ってよい壁時計の時間 | —（拡張） |
+| `budget_off()` | 3 つの予算を `None` にする | `budgetOff` |
+| `conflict_budget()`，`propagation_budget()`，`time_budget()` | 現在の予算 | |
 | `interrupt_handle()` | `InterruptHandle`（`Clone + Send + Sync`）．その `interrupt()` で別のスレッドから探索を止める | `interrupt`（`asynch_interrupt`） |
 | `clear_interrupt()`，`InterruptHandle::clear()` | フラグを下ろす | `clearInterrupt` |
 | `solve_limited(&[Lit])` | `Some(Sat)`，`Some(Unsat)`，制限に達したら `None` | `solveLimited`（`l_Undef`） |
 
 予算は **`solve_limited` の各呼び出しの開始時点から** 数えます．どの呼び出しも予算をまるごと使え，止まった探索はもう一度呼ぶだけで続けられます．MiniSat の `setConfBudget(x)` は呼ばれた時点の `conflicts + x` を記録するので，次に設定し直すまで，その後の呼び出しが予算を共有します．各呼び出しの直前に予算を設定する（ふつうの使い方）なら両者は一致します．制限は MiniSat と同じ箇所，つまり各決定の前と各リスタートの後で確かめるので，連続して起きた数回の衝突の分だけ，衝突数の予算を超えることがあります．
 
+時間の予算は呼び出しの開始時点から `std::time::Instant` で測り，時計はこれと同じ箇所で読みます（時間の予算を設定したときだけ）．衝突が長く続いたり，1 回の単位伝播が長かったりすると，その分だけ超えることがあります．`add_clause` や `simplify` にかかる時間は制限しません．MiniSat のソルバー自体には時間の制限が無く，`main` が `setrlimit`（`-cpu-lim`）でプロセス全体の CPU 時間を制限します．
+
 `None` が返った後，ソルバーは決定レベル 0 に戻っており，`okay()` のままです．`model()` と `conflict()` は空で，証明に空節は書きません．学習節・活性度・保存した位相は残り，`stats()` には止まるまでの仕事が含まれます．次の呼び出しはその状態から続けます．ただし，どの呼び出しとも同じく，予算・リスタートの列・学習節の上限は新しくなります．予算がなくフラグが下りていれば，`solve_limited` は `solve_with` とまったく同じに探索し，統計も一致します．
 
 `solve()` と `solve_with()` は必ず答えを出します．予算もフラグも見ず，そのまま残します（MiniSat の `solve` は最初に `budgetOff()` を呼びます）．中断フラグは，MiniSat と同じく下ろすまで上がったままなので，その間 `solve_limited` はすぐに `None` を返します．ソルバーを複製すると，複製は自分専用のフラグを持ちます．
 
-時間の上限は，フラグを上げるスレッドで作れます．
+時間の上限は `set_time_budget(Some(duration))` で設定します．フラグを上げるスレッドでも同じことが外からでき，こちらは予算を見ない呼び出しも止められます．
 
 ```rust
 use std::time::Duration;
@@ -150,6 +158,83 @@ fn query(s: &mut Solver, q: Lit) -> Option<SolveResult> {
 }
 ```
 
+### レベル 0 で確定した値
+
+`fixed_value(lit)` は，ソルバーが `lit` の変数を決定レベル 0 で割り当てていれば `Some(true)` か `Some(false)`，そうでなければ `None` を返します．`fixed_literals()` はそれらのリテラルを割り当てた順に並べたもの（トレイルのレベル 0 の部分）です．どれも節集合から導かれます．
+
+呼び出しの間，ソルバーはレベル 0 にあり，レベル 0 の割り当ては単位伝播について閉じています．`add_clause` は単位節（またはレベル 0 の値で 1 リテラルに縮んだ節）を割り当て，返る前に伝播します．未割り当てのリテラルを 2 つ以上持つ節は，その後の割り当てが無い限り単位節にならず，その割り当てもまた伝播されます．したがって，加えたばかりの単位節とその帰結はすぐに見え，伝播だけを走らせる呼び出しは要りません．この集合は増えるだけです．増えるのは，単位節を加えたときと，`solve`・`solve_with`・`solve_limited` が単位節を学習したとき（止まった呼び出しや，仮定のせいで UNSAT になった呼び出しでも）です．仮定とそこから導かれるものは確定しません．`simplify` は新しく何も確定させません．`okay()` が `false` になった後は節集合が UNSAT なので，この一覧は矛盾が見つかるまでに割り当てたものにすぎません．
+
+```rust
+use oxisat::Solver;
+
+let mut s = Solver::new();
+let (a, b, c) = (s.new_var(), s.new_var(), s.new_var());
+s.add_clause(&[a.neg_lit(), b.pos_lit()]); // a → b
+s.add_clause(&[b.neg_lit(), c.neg_lit()]); // b → ¬c
+s.add_clause(&[a.pos_lit()]); // すぐに伝播される
+assert_eq!(s.fixed_literals(), &[a.pos_lit(), b.pos_lit(), c.neg_lit()]);
+assert_eq!(s.fixed_value(c.pos_lit()), Some(false));
+```
+
+### 選択変数
+
+選択変数（activation literal）は，守りたい節に否定で加える新しい変数です．これで節を呼び出しごとに有効にでき，後で恒久的に取り除けます．
+
+- `new_selector()` が変数を作り，その正リテラル `s` を返す．
+- `add_clause_with_selector(s, &lits)` が `¬s ∨ lits` を加える．
+- 呼び出しの仮定に `s` を入れれば守られた節が成り立つ．入れなければ節は縛りにならない（ソルバーは `s` を偽にできる）．
+- `release_selector(s)` が単位節 `¬s` を加え，守られた節をすべて恒久的に充足させる．その後 `simplify` がそれらを取り除く．
+
+選択変数はこれらのメソッドを通してだけ使います（節には否定で，仮定には正で）．そうすれば `s` を含む節は無いので，守られた節も最後の `¬s` も `¬s` について RAT です．証明のシンクがあれば，どちらのメソッドもその節を `¬s` を先頭にして補題として証明に書くので，選択変数を使うソルバーが書いた証明も元の CNF に対して検査を通ります（drat-trim の後ろ向き・前向きの両モード）．
+
+```rust
+use oxisat::{SolveResult, Solver};
+
+let mut s = Solver::new();
+let x = s.new_var();
+let sel = s.new_selector();
+s.add_clause_with_selector(sel, &[x.pos_lit()]); // sel を仮定している間は x
+assert_eq!(s.solve_with(&[sel, x.neg_lit()]), SolveResult::Unsat);
+assert_eq!(s.solve_with(&[x.neg_lit()]), SolveResult::Sat); // 仮定しなければ縛りにならない
+s.release_selector(sel); // 恒久的に無効
+```
+
+### 極小コア
+
+`conflict()` は，節集合と合わせると UNSAT になる仮定の部分集合を示しますが，極小とは限りません．`minimize_core(&assumptions)` はそれを縮めます．仮定のもとで解き，衝突節に現れる仮定を取り出し，1 つずつ外していきます（削除法）．外しても残りが UNSAT なら，そのリテラルを捨て，候補を新しい衝突節に現れるものに絞ります．外すと残りが SAT になるなら残します．コアは縮むだけなので，そのリテラルは以後も必要なままです．結果は極小コア（どのリテラルを 1 つ外しても節集合が充足可能になる）ですが，最小とは限りません．呼び出す `solve_with` は，最初の衝突節のリテラル数に 1 を足した回数以下です．仮定のもとで充足可能なら `None`，仮定が無くても UNSAT なら `Some(vec![])` を返します．リテラルは `assumptions` の順に並びます．節集合は変わりません（学習節が増えるだけです）．
+
+`minimize_core_limited(&assumptions)` はすべての呼び出しを `solve_limited` で行い，予算と中断フラグのもとで動きます．戻り値は `CoreResult` で，最初の呼び出しが止まれば `Unknown`，充足可能なら `Sat`，それ以外は `Unsat { core, minimal }` です．確認が止まったリテラルは残し，そのとき `minimal` は `false` になります．
+
+```rust
+use oxisat::Solver;
+
+let mut s = Solver::new();
+let (a, b, c, d) = (s.new_var(), s.new_var(), s.new_var(), s.new_var());
+s.add_clause(&[a.neg_lit(), b.neg_lit()]); // ¬(a ∧ b)
+s.add_clause(&[c.neg_lit(), d.neg_lit()]); // ¬(c ∧ d)
+let core = s.minimize_core(&[a.pos_lit(), b.pos_lit(), c.pos_lit(), d.pos_lit()]).unwrap();
+assert!(core == [a.pos_lit(), b.pos_lit()] || core == [c.pos_lit(), d.pos_lit()]);
+```
+
+### モデルの列挙
+
+`enumerate_models(&assumptions, projection, limit)` は，仮定のもとでの節集合のモデルを，`projection` の変数（`None` なら列挙を始めた時点のすべての変数）の値で区別して，最大 `limit` 個（`None` ならすべて）返します．各モデルは `Vec<Lit>` で，列挙する変数ごとにモデルで真になるリテラルを，`projection` の順（または変数の順）に並べたものです．`models(&assumptions, projection)` は，これが集める反復子です．
+
+モデルを 1 つ見つけるたびに，射影した変数上でのモデルの否定を阻止節として加えます．阻止節はこの列挙のために作った選択変数 `a` で守り，節は `¬a ∨ block` の形です．各呼び出しは与えた仮定の後に `a` を仮定します．反復子を捨てると（使い切ったかどうかによらず），`release_selector(a)` が `¬a` を加え，阻止節をすべて無効にします．ソルバーは元の解（元の変数上で）を取り戻し，学習した節は残ります．どの選択変数とも同じく，阻止節と `¬a` は RAT の補題として証明に書くので，証明を出力しているソルバーでも列挙を使えます．後で見つけた UNSAT の答えの証明も，元の CNF に対して検査を通ります．
+
+列挙のたびに変数が 1 つ作られ，最後に偽に固定されます．後で射影なしで列挙すると，その変数もモデルに含まれます（リテラルは負）．
+
+```rust
+use oxisat::Solver;
+
+let mut s = Solver::new();
+let (a, b, c) = (s.new_var(), s.new_var(), s.new_var());
+s.add_clause(&[a.pos_lit(), b.pos_lit()]); // a ∨ b
+assert_eq!(s.enumerate_models(&[], Some(&[a, b]), None).len(), 3);
+assert_eq!(s.enumerate_models(&[], Some(&[a, b, c]), None).len(), 6);
+assert_eq!(s.enumerate_models(&[c.pos_lit()], Some(&[a, b, c]), Some(2)).len(), 2);
+```
+
 ### インクリメンタルな API と MiniSat との対応
 
 | oxisat | MiniSat 2.2 | |
@@ -160,9 +245,16 @@ fn query(s: &mut Solver, q: Lit) -> Option<SolveResult> {
 | `set_propagation_budget(Some(x))` | `setPropBudget(x)` | 同上 |
 | `budget_off()` | `budgetOff()` | |
 | `interrupt_handle().interrupt()`，`clear_interrupt()` | `interrupt()`，`clearInterrupt()` | |
+| `set_time_budget(Some(t))` | — | 拡張（MiniSat の `main` には CPU 時間の `-cpu-lim` がある） |
 | `conflict()` | `conflict` | |
 | `reset_heuristic()` | — | 拡張 |
 | `reset_phases()` | — | 拡張 |
+| `fixed_value(l)`，`fixed_literals()` | レベル 0 での `value(l)`，`trail`（非公開） | 拡張 |
+| `new_selector()`，`add_clause_with_selector`，`release_selector` | `newVar()` と `addClause` を手で組む | 拡張（証明に RAT の補題を書く） |
+| `minimize_core`，`minimize_core_limited` | — | 拡張 |
+| `enumerate_models`，`models` | — | 拡張 |
+| `set_progress(sink)` | `verbosity >= 1`（stdout に出力） | 同じ行を同じ時機に出す |
+| `stats().to_json()` | — | 拡張 |
 
 ### DIMACS ファイルから
 
@@ -276,4 +368,24 @@ s.flush_proof()?; // reports the first write error, if any
 drop(s.take_proof()); // closes the file
 ```
 
+`add_clause_with_selector` と `release_selector` で加えた節（したがってモデルの列挙の阻止節も）は，入力の CNF に含まれないので，追加として証明に書きます．これらは先頭のリテラルについて RAT です（[選択変数](#選択変数) を参照）．開始後にそれ以外の方法で加えた節は書きません．入力と同じく，検査器に渡す CNF に含める必要があります．
+
 シンクのメソッド（`add`，`delete`，`flush`）は探索中に失敗しません．ライタは最初の I/O エラーを保持して `flush` で返すので，I/O の問題で探索が変わることはありません．証明の有無にかかわらず，探索とその統計は同じです．`has_proof()` はシンクが設定されているかを返し，`take_proof()` はフラッシュせずにシンクを取り外します．証明をメモリに集めたいときは `ProofSink` を自分で実装します．
+
+## 進捗表示
+
+`Solver::set_progress` で設定した `ProgressSink` は，MiniSat 2.2 が `verbosity >= 1` で出す表の行を，同じ時機に受け取ります．`solve` の呼び出しが始まると `solve_start`（MiniSat は見出しを出す），MiniSat の学習節の上限の調整が走るたびに衝突の後で `progress`（各呼び出しの衝突 100，250，475，812，…回目の後．`learntsize_adjust_start_confl` から始まり，間隔が `learntsize_adjust_inc` 倍ずつ伸びる），呼び出しが終わると（答えが出ても，止まっても）`solve_end` です．1 行（`Progress`）は，衝突数，レベル 0 で確定していない変数の数，問題節の数とそのリテラル数，学習節の上限（`LbdReduction` のように上限を持たない削減方針では `None`），学習節の数とそのリテラル数，MiniSat の `progressEstimate` を持ちます．時機はソルバー自身が数えるので，どの削減方針でも同じです．シンクは観察するだけで，シンクの有無にかかわらず探索は同じです．
+
+`ProgressTable::new(writer, prefix)` は MiniSat の表を，各行の前に `prefix` を付けて書きます．既定のコンポーネントでは，同じ入力に対して C++ の MiniSat 2.2.0 と 1 文字違わず同じ行になります．コマンドラインの `-verb=2` は接頭辞 `"c "` でこれを使います．
+
+```rust
+use oxisat::{ProgressTable, Solver};
+
+let mut s = Solver::new();
+s.set_progress(Box::new(ProgressTable::new(std::io::stdout(), "")));
+// ... 節を加えて解く．表は MiniSat と同じく stdout に出る ...
+```
+
+## 統計の JSON
+
+`Stats::to_json()` は統計を 1 つの JSON オブジェクトとして返します．フィールドごとにフィールド名のメンバーを，宣言の順に並べます（`{"decisions":12,"rnd_decisions":0,...,"gcs":1}`）．コマンドラインの `-stats-json=<path>` は，これを答え・実行の規模・時間と合わせて書き出します（[cli.ja.md](cli.ja.md#統計の-json) を参照）．

@@ -19,9 +19,13 @@ cargo clippy --all-targets -- -D warnings
 | `tests/stress.rs` | リスタート，削減，単純化，ガベージコレクションが絶えず起きるオプションで解き，答えを基準 DPLL と splr に照らす．これらの処理が実際に走ったことも assert する．デバッグビルドでは，ガベージコレクションのたびに節データベースの不変条件も検査する |
 | `tests/drat.rs` | UNSAT の証明はすべて，テキストとバイナリの両方で，`tests/common` の小さな前向き RUP 検査器で検査する．証明の有無で答えと統計が同じであることを確かめる．drat-trim があれば，一部の証明（と CLI の証明）を drat-trim でも検査する |
 | `tests/components.rs` | 既定以外の 7 つのコンポーネントの組み合わせに，差分・学習節の健全性・ストレス・DRAT の検査を同じように行う |
-| `tests/budget.rs` | `solve_limited`: 衝突数の予算・伝播数の予算・別スレッドからの中断で止まった後も，ソルバーは `okay` のままで，モデルと `conflict` は空，続けて呼べば正しい答えに達する（仮定つきでも）．止まったときに空節は書かれず，後の呼び出しで完了した反駁は RUP 検査器と drat-trim（`DRAT_TRIM`，または `bench/` の下のもの）を通る．制限が無ければ答えと統計が `solve_with` と一致する |
+| `tests/budget.rs` | `solve_limited`: 衝突数の予算・伝播数の予算・時間の予算・別スレッドからの中断で止まった後も，ソルバーは `okay` のままで，モデルと `conflict` は空，続けて呼べば正しい答えに達する（仮定つきでも）．止まったときに空節は書かれず，後の呼び出しで完了した反駁は RUP 検査器と drat-trim（`DRAT_TRIM`，または `bench/` の下のもの）を通る．制限が無ければ答えと統計が `solve_with` と一致する |
 | `tests/reset.rs` | 何も学習しなかった問い合わせの後に `reset_heuristic` と `reset_phases` を呼ぶと，次の探索は答え・決定・衝突・伝播の回数まで新しいソルバーと一致する．`Vsids` と `Vmtf`，`rnd_init_act` とランダムな決定の有無のそれぞれで確かめ，戻さなければいずれかの場合で食い違うことも確かめる．学習節は残り，`BranchHeuristic::reset` を上書きしないヒューリスティックは状態を保つ |
-| `tests/edge_cases.rs`，`tests/cli.rs` | ソルバーとパーサの境界的な場合，バイナリの出力形式と終了コード |
+| `tests/fixed.rs` | `fixed_value`／`fixed_literals`: `add_clause` のたびに，確定したリテラルがそれまでの節の単位伝播の閉包（素朴な伝播器で計算）とちょうど一致し，その伝播が矛盾するときに限りソルバーが UNSAT になる．解いても確定したリテラルは増えるだけで，どれも節集合から導かれる（基準 DPLL）．仮定は確定しない |
+| `tests/core.rs` | `minimize_core`: コアは仮定の部分集合で，UNSAT で，極小である（どのリテラルを外しても残りが SAT になることを基準 DPLL で確かめる）ことを，ランダムな 300 問で確かめる．SAT のときに限り `None`，節集合が UNSAT なら空のコア．予算のもとでは，確認が止まったリテラルを残して `minimal: false` を返す |
+| `tests/enumerate.rs` | `enumerate_models`／`models`: 射影の有無・仮定の有無のそれぞれで，見つかるモデルが総当たりの列挙と一致し，どれも 1 度だけ見つかる．列挙の後（止めた列挙の後も）解は元に戻る．証明を出力していても，列挙の後に見つけた UNSAT の答えの証明が drat-trim の後ろ向きモードと前向きモード（`-f`．すべての補題を検査）で VERIFIED になる．選択変数で節を有効・無効にできる |
+| `tests/progress.rs` | `set_progress`: 3 つのコンポーネントの組み合わせで，答えと統計がシンクの無いときと一致する．各呼び出しの衝突 100，250，475，…回目の後に行が出て，`solve_start` と `solve_end` の間に収まる（止まった呼び出しでも） |
+| `tests/edge_cases.rs`，`tests/cli.rs` | ソルバーとパーサの境界的な場合，バイナリの出力形式と終了コード，`-time-limit`，`-verb` の各段（レベル 1 が既定の出力），`-stats-json` のファイル（パースして `c` 行と比べる） |
 
 splr は開発時の依存（dev-dependency）にすぎません．SATLIB のファイルや drat-trim を使うテストは `bench/` の下を探し，なければメッセージを出して飛ばします．
 

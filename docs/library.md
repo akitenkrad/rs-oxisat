@@ -47,8 +47,13 @@ The main methods of `Solver`:
 | `solve_limited(&[Lit])` | `solve_with` under a conflict budget, a propagation budget and an interrupt flag; `None` if a limit stopped it (MiniSat's `solveLimited`). See [Limited solving](#limited-solving) |
 | `reset_heuristic()`, `reset_phases()` | forget the decision heuristic's scores, or the saved phases, keeping the learnt clauses (not in MiniSat). See [Independent queries](#independent-queries-on-one-solver) |
 | `conflict()` | after `solve_with` returned UNSAT because of the assumptions, a clause of negated assumptions implied by the clause set (MiniSat's `conflict`); empty otherwise |
+| `fixed_value(Lit)`, `fixed_literals()` | the values fixed at decision level 0 (not in MiniSat). See [Values fixed at level 0](#values-fixed-at-level-0) |
+| `new_selector()`, `add_clause_with_selector(s, &[Lit])`, `release_selector(s)` | clauses that hold only while a selector is assumed, and can be disabled for good (not in MiniSat). See [Selectors](#selectors) |
+| `minimize_core(&[Lit])`, `minimize_core_limited(&[Lit])` | a minimal UNSAT subset of the assumptions (not in MiniSat). See [Minimal cores](#minimal-cores) |
+| `enumerate_models(&[Lit], projection, limit)`, `models(&[Lit], projection)` | the models, by blocking clauses, optionally projected (not in MiniSat). See [Model enumeration](#model-enumeration) |
 | `model()` | the assignment from the last successful `solve` or `solve_with`, indexed by variable |
-| `stats()` | `Stats`: decisions, random decisions, propagations, conflicts, learnt clauses and literals, restarts, reductions, removed learnts, garbage collections (accumulated across `solve` calls) |
+| `stats()` | `Stats`: decisions, random decisions, propagations, conflicts, learnt clauses and literals, restarts, reductions, removed learnts, garbage collections (accumulated across `solve` calls); `Stats::to_json()` writes them as JSON |
+| `set_progress(sink)` | progress reports during the search, as MiniSat's table at `-verb=1`. See [Progress reports](#progress-reports) |
 | `okay()` | `false` once the solver is in an UNSAT state |
 | `num_vars()`, `num_clauses()`, `num_learnts()`, `learnt_clauses()` | sizes and the learnt clauses |
 
@@ -137,14 +142,15 @@ called between searches (at decision level 0), which is always the case from out
 
 ### Limited solving
 
-`solve_limited(&assumptions)` is `solve_with` with three limits, all off by default:
+`solve_limited(&assumptions)` is `solve_with` with four limits, all off by default:
 
 | method | meaning | MiniSat |
 |---|---|---|
 | `set_conflict_budget(Option<u64>)` | conflicts each `solve_limited` call may spend; `None` = no limit | `setConfBudget` |
 | `set_propagation_budget(Option<u64>)` | propagations (as counted in `Stats::propagations`) each call may spend | `setPropBudget` |
-| `budget_off()` | both budgets to `None` | `budgetOff` |
-| `conflict_budget()`, `propagation_budget()` | the current budgets | |
+| `set_time_budget(Option<Duration>)` | wall-clock time each call may spend | — (extension) |
+| `budget_off()` | the three budgets to `None` | `budgetOff` |
+| `conflict_budget()`, `propagation_budget()`, `time_budget()` | the current budgets | |
 | `interrupt_handle()` | an `InterruptHandle` (`Clone + Send + Sync`) whose `interrupt()` stops the search from another thread | `interrupt` (`asynch_interrupt`) |
 | `clear_interrupt()`, `InterruptHandle::clear()` | lower the flag | `clearInterrupt` |
 | `solve_limited(&[Lit])` | `Some(Sat)`, `Some(Unsat)`, or `None` if a limit was reached | `solveLimited` (`l_Undef`) |
@@ -156,6 +162,12 @@ shared by the calls that follow until it is set again; the two agree when the bu
 set right before each call, which is the usual pattern. The limits are checked where
 MiniSat checks them, before each decision and after each restart, so a search may
 overshoot a conflict budget by the few conflicts it meets in a row.
+
+The time budget is measured with `std::time::Instant` from the start of the call, and
+the clock is read at those same points (only when a time budget is set). A long run of
+conflicts or one long unit propagation can overshoot it by that much; the time spent in
+`add_clause` or `simplify` is not limited. MiniSat's solver has no time limit; its
+`main` limits the CPU time of the whole process with `setrlimit` (`-cpu-lim`).
 
 After `None` the solver is back at decision level 0 and still `okay()`; `model()` and
 `conflict()` are empty; no empty clause is written to the proof; the learnt clauses,
@@ -170,7 +182,8 @@ interrupt flag stays raised until it is cleared, as in MiniSat, so every
 `solve_limited` returns `None` at once while it is up. A clone of a solver gets its own
 flag.
 
-A time limit is a thread that raises the flag:
+A time limit is `set_time_budget(Some(duration))`. A thread that raises the flag does
+the same from outside, and also stops calls that ignore the budgets:
 
 ```rust
 use std::time::Duration;
@@ -209,6 +222,130 @@ fn query(s: &mut Solver, q: Lit) -> Option<SolveResult> {
 }
 ```
 
+### Values fixed at level 0
+
+`fixed_value(lit)` is `Some(true)` or `Some(false)` when the solver has assigned `lit`'s
+variable at decision level 0, `None` otherwise; `fixed_literals()` lists those literals
+in the order they were assigned (the level-0 part of the trail). Every one of them is
+implied by the clause set.
+
+Between calls the solver is at level 0, and the level-0 assignment is closed under unit
+propagation: `add_clause` assigns a unit clause (or a clause that level-0 values shorten
+to one literal) and propagates it before it returns, and a clause with two or more
+unassigned literals cannot become unit without a later assignment, which is propagated
+in turn. A unit just added and its consequences are therefore visible at once; there is
+no separate propagation call. The set only grows: by units added, and by the learnt
+units of `solve`, `solve_with` and `solve_limited` (also of a stopped or
+assumption-UNSAT call). Assumptions and what they imply are never fixed, and `simplify`
+fixes nothing new. Once `okay()` is `false` the clause set is UNSAT and the list is
+only what was assigned before the contradiction was found.
+
+```rust
+use oxisat::Solver;
+
+let mut s = Solver::new();
+let (a, b, c) = (s.new_var(), s.new_var(), s.new_var());
+s.add_clause(&[a.neg_lit(), b.pos_lit()]); // a → b
+s.add_clause(&[b.neg_lit(), c.neg_lit()]); // b → ¬c
+s.add_clause(&[a.pos_lit()]); // propagated at once
+assert_eq!(s.fixed_literals(), &[a.pos_lit(), b.pos_lit(), c.neg_lit()]);
+assert_eq!(s.fixed_value(c.pos_lit()), Some(false));
+```
+
+### Selectors
+
+A selector (activation literal) is a fresh variable added negated to the clauses it
+guards, so that they can be switched on per call and removed for good later:
+
+- `new_selector()` creates the variable and returns its positive literal `s`;
+- `add_clause_with_selector(s, &lits)` adds `¬s ∨ lits`;
+- with `s` among the assumptions of a call the guarded clauses hold; without it they
+  are free (the solver can set `s` false);
+- `release_selector(s)` adds the unit clause `¬s`, which satisfies every guarded clause
+  for good; `simplify` then removes them.
+
+A selector must appear only through these methods: negated in clauses, positive in
+assumptions. Then no clause contains `s`, so every guarded clause and the final `¬s`
+are RAT on `¬s`. With a proof sink, both methods write the clause to the proof as a
+lemma with `¬s` first, so a proof written by a solver that uses selectors still checks
+against the original CNF (drat-trim, backward and forward modes).
+
+```rust
+use oxisat::{SolveResult, Solver};
+
+let mut s = Solver::new();
+let x = s.new_var();
+let sel = s.new_selector();
+s.add_clause_with_selector(sel, &[x.pos_lit()]); // x, while sel is assumed
+assert_eq!(s.solve_with(&[sel, x.neg_lit()]), SolveResult::Unsat);
+assert_eq!(s.solve_with(&[x.neg_lit()]), SolveResult::Sat); // not assumed: free
+s.release_selector(sel); // gone for good
+```
+
+### Minimal cores
+
+`conflict()` names a subset of the assumptions that is UNSAT with the clause set, but
+not a minimal one. `minimize_core(&assumptions)` shrinks it: it solves under the
+assumptions, takes those named in the conflict, and removes them one at a time (the
+deletion method). A literal whose removal leaves the rest UNSAT is dropped, and the
+candidates are cut down to the new conflict; one whose removal makes the rest SAT is
+kept, and stays necessary because the core only shrinks. The result is a minimal core
+— removing any one of its literals makes the clause set satisfiable — though not
+necessarily the smallest one; it takes at most one `solve_with` call per literal of the
+first conflict, plus one. It returns `None` if the clause set is satisfiable under the
+assumptions, and `Some(vec![])` if it is UNSAT without them. The literals come back in
+the order of `assumptions`. The clause set is not changed (only learnt clauses are
+added).
+
+`minimize_core_limited(&assumptions)` makes every call with `solve_limited`, under the
+budgets and the interrupt flag, and returns a `CoreResult`: `Unknown` if the first call
+was stopped, `Sat`, or `Unsat { core, minimal }`. A literal whose check was stopped is
+kept, and `minimal` is then `false`.
+
+```rust
+use oxisat::Solver;
+
+let mut s = Solver::new();
+let (a, b, c, d) = (s.new_var(), s.new_var(), s.new_var(), s.new_var());
+s.add_clause(&[a.neg_lit(), b.neg_lit()]); // ¬(a ∧ b)
+s.add_clause(&[c.neg_lit(), d.neg_lit()]); // ¬(c ∧ d)
+let core = s.minimize_core(&[a.pos_lit(), b.pos_lit(), c.pos_lit(), d.pos_lit()]).unwrap();
+assert!(core == [a.pos_lit(), b.pos_lit()] || core == [c.pos_lit(), d.pos_lit()]);
+```
+
+### Model enumeration
+
+`enumerate_models(&assumptions, projection, limit)` returns the models of the clause
+set under the assumptions, distinct on the variables of `projection` (`None`: every
+variable that exists when the enumeration starts), at most `limit` of them (`None`:
+all). Each model is a `Vec<Lit>` holding, for each enumerated variable, its literal
+that is true in the model, in the order of `projection` (or of the variables).
+`models(&assumptions, projection)` is the iterator it collects.
+
+After each model, the negation of the model on the projected variables is added as a
+blocking clause, guarded by a selector `a` created for the enumeration: the clause is
+`¬a ∨ block`, and every call assumes `a` after the given assumptions. When the iterator
+is dropped, exhausted or not, `release_selector(a)` adds `¬a`, which disables every
+blocking clause: the solver has its original solutions again (on the original
+variables) and keeps what it learnt. As with any selector, the blocking clauses and
+`¬a` are written to the proof as RAT lemmas, so the enumeration can be used on a solver
+that writes a proof: an UNSAT answer found later still has a proof that checks against
+the original CNF.
+
+Each enumeration creates one variable, fixed false at the end; a later enumeration
+without a projection includes it in its models (its literal is negative).
+
+```rust
+use oxisat::Solver;
+
+let mut s = Solver::new();
+let (a, b, c) = (s.new_var(), s.new_var(), s.new_var());
+s.add_clause(&[a.pos_lit(), b.pos_lit()]); // a ∨ b
+assert_eq!(s.enumerate_models(&[], Some(&[a, b]), None).len(), 3);
+assert_eq!(s.enumerate_models(&[], Some(&[a, b, c]), None).len(), 6);
+assert_eq!(s.enumerate_models(&[c.pos_lit()], Some(&[a, b, c]), Some(2)).len(), 2);
+```
+
 ### MiniSat correspondence of the incremental API
 
 | oxisat | MiniSat 2.2 | |
@@ -219,9 +356,16 @@ fn query(s: &mut Solver, q: Lit) -> Option<SolveResult> {
 | `set_propagation_budget(Some(x))` | `setPropBudget(x)` | likewise |
 | `budget_off()` | `budgetOff()` | |
 | `interrupt_handle().interrupt()`, `clear_interrupt()` | `interrupt()`, `clearInterrupt()` | |
+| `set_time_budget(Some(t))` | — | extension (MiniSat's `main` has `-cpu-lim`, CPU time) |
 | `conflict()` | `conflict` | |
 | `reset_heuristic()` | — | extension |
 | `reset_phases()` | — | extension |
+| `fixed_value(l)`, `fixed_literals()` | `value(l)` at level 0, `trail` (not public) | extension |
+| `new_selector()`, `add_clause_with_selector`, `release_selector` | `newVar()` and `addClause` by hand | extension (with the RAT lemmas in the proof) |
+| `minimize_core`, `minimize_core_limited` | — | extension |
+| `enumerate_models`, `models` | — | extension |
+| `set_progress(sink)` | `verbosity >= 1` (prints to stdout) | same rows at the same points |
+| `stats().to_json()` | — | extension |
 
 ### From a DIMACS file
 
@@ -344,8 +488,49 @@ s.flush_proof()?; // reports the first write error, if any
 drop(s.take_proof()); // closes the file
 ```
 
+Clauses added with `add_clause_with_selector` and `release_selector` (and so the
+blocking clauses of a model enumeration) are written to the proof as additions, since
+the input CNF does not contain them; they are RAT on their first literal (see
+[Selectors](#selectors)). Other clauses added after the start are not written: like the
+input, they must be in the CNF given to the checker.
+
 The sink methods (`add`, `delete`, `flush`) cannot fail during the search: a writer
 keeps its first I/O error and returns it from `flush`, so an I/O problem never changes
 the search. The search and its statistics are the same with or without a proof.
 `has_proof()` tells whether a sink is set; `take_proof()` removes it without flushing.
 To collect a proof in memory, implement `ProofSink` yourself.
+
+## Progress reports
+
+A `ProgressSink` set with `Solver::set_progress` receives the rows of the table MiniSat
+2.2 prints with `verbosity >= 1`, at the same points: `solve_start` when a `solve` call
+starts (MiniSat prints the header), `progress` after a conflict whenever MiniSat's
+learnt-clause limit adjustment runs (after conflicts 100, 250, 475, 812, ... of each
+call: `learntsize_adjust_start_confl`, then intervals growing by
+`learntsize_adjust_inc`), and `solve_end` when the call ends, decided or stopped. A row
+(`Progress`) holds the conflicts, the variables not fixed at level 0, the problem
+clauses and their literals, the learnt-clause limit (`None` for a reduction policy
+without one, such as `LbdReduction`), the learnt clauses and their literals, and
+MiniSat's `progressEstimate`. The schedule is the solver's own, so it is the same for
+every reduction policy. The sink only observes: the search is the same with or without
+it.
+
+`ProgressTable::new(writer, prefix)` writes MiniSat's table, each line preceded by
+`prefix`. With the default components the rows are character for character those of
+C++ MiniSat 2.2.0 on the same input; the command line's `-verb=2` uses it with the
+prefix `"c "`.
+
+```rust
+use oxisat::{ProgressTable, Solver};
+
+let mut s = Solver::new();
+s.set_progress(Box::new(ProgressTable::new(std::io::stdout(), "")));
+// ... add clauses, solve: the table goes to stdout as MiniSat's does ...
+```
+
+## Statistics as JSON
+
+`Stats::to_json()` returns the statistics as one JSON object, a member per field named
+as the field, in declaration order (`{"decisions":12,"rnd_decisions":0,...,"gcs":1}`).
+The command line's `-stats-json=<path>` writes it together with the answer and the
+sizes and times of the run (see [cli.md](cli.md#statistics-as-json)).

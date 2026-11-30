@@ -20,6 +20,15 @@
 //! MiniSat, [`Solver::reset_heuristic`] and [`Solver::reset_phases`], return the
 //! branching state to that of a new solver between independent queries.
 //!
+//! Further extensions for incremental use, none of them in MiniSat: the values
+//! fixed at decision level 0 ([`Solver::fixed_value`], [`Solver::fixed_literals`]),
+//! a time budget ([`Solver::set_time_budget`]), selectors that switch clauses on
+//! per call and off for good ([`Solver::new_selector`]), minimal UNSAT cores of
+//! the assumptions ([`Solver::minimize_core`]) and model enumeration with
+//! blocking clauses ([`Solver::enumerate_models`]), which keeps a DRAT proof
+//! valid. [`Solver::set_progress`] reports the search as MiniSat's `-verb=1`
+//! table ([`progress`]), and [`Stats::to_json`] writes the statistics as JSON.
+//!
 //! DRAT proofs of unsatisfiability ([`proof`]): with [`Solver::set_proof`] the
 //! solver writes every learnt clause, every clause deletion, every clause
 //! shortened at level 0 and the final empty clause, in the textual or binary
@@ -52,6 +61,7 @@ pub mod check;
 pub mod clause;
 pub mod dimacs;
 pub mod heap;
+pub mod progress;
 pub mod proof;
 pub mod reduction;
 pub mod reference;
@@ -63,8 +73,9 @@ pub mod types;
 pub use branch::{BranchHeuristic, Vmtf, Vsids};
 pub use check::check_model;
 pub use dimacs::{Cnf, ParseError, ParseErrorKind, ParseWarning};
+pub use progress::{Progress, ProgressSink, ProgressTable};
 pub use proof::{DratFormat, DratWriter, ProofSink};
 pub use reduction::{ActivityReduction, LbdReduction, ReductionPolicy};
 pub use restart::{Glucose, Luby, RestartPolicy};
-pub use solver::{InterruptHandle, SolveResult, Solver, SolverOptions, Stats};
+pub use solver::{CoreResult, InterruptHandle, Models, SolveResult, Solver, SolverOptions, Stats};
 pub use types::{LBool, Lit, Var};

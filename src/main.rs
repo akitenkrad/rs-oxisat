@@ -12,11 +12,17 @@
 //! `-reduce-first` and `-reduce-inc`. Each of the eight combinations is a separate
 //! monomorphised `Solver<B, R, D>`, chosen by a `match` in `run`.
 //!
-//! A search can be limited with `-conf-budget=<n>` and `-prop-budget=<n>` (no
-//! limit by default): the solver stops after about that many conflicts or
-//! propagations (`Solver::solve_limited`), prints `s UNKNOWN` and exits with 0,
-//! as MiniSat's `main` does for an indeterminate answer. Without them the solver
-//! runs `Solver::solve`, as before.
+//! A search can be limited with `-conf-budget=<n>`, `-prop-budget=<n>` and
+//! `-time-limit=<seconds>` (no limit by default): the solver stops after about
+//! that many conflicts or propagations, or once that much wall-clock time has
+//! passed since the program started (`Solver::solve_limited`), prints
+//! `s UNKNOWN` and exits with 0, as MiniSat's `main` does for an indeterminate
+//! answer. Without them the solver runs `Solver::solve`, as before.
+//!
+//! `-verb=<0..2>` (default 1) sets how much is printed: 0 only the answer (and
+//! parser warnings), 1 the statistics as `c` lines (the output of earlier
+//! versions), 2 also MiniSat's progress table, as `c` lines on stdout, while
+//! solving. `-stats-json=<path>` writes the answer and the statistics as JSON.
 //!
 //! A DRAT proof is written with `--proof <path>` (or `--proof=<path>`), in the
 //! format given by `--proof-format text|binary` (default `text`). These two
@@ -31,12 +37,12 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use oxisat::dimacs::{self, Cnf};
 use oxisat::{
-    ActivityReduction, BranchHeuristic, DratFormat, DratWriter, Glucose, LBool, LbdReduction, Luby, ReductionPolicy, RestartPolicy, SolveResult,
-    Solver, SolverOptions, Vmtf, Vsids, check_model,
+    ActivityReduction, BranchHeuristic, DratFormat, DratWriter, Glucose, LBool, LbdReduction, Luby, ProgressTable, ReductionPolicy, RestartPolicy,
+    SolveResult, Solver, SolverOptions, Vmtf, Vsids, check_model,
 };
 
 const LINE_WIDTH: usize = 80;
@@ -44,7 +50,7 @@ const LINE_WIDTH: usize = 80;
 const USAGE: &str = "usage: oxisat [OPTIONS] [FILE]
 
 Reads a DIMACS CNF from FILE, or stdin if absent.
-Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 0 = UNKNOWN (budget used up), 1 = error.
+Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 0 = UNKNOWN (a limit was reached), 1 = error.
 
 Proof output:
   --proof <path>, --proof=<path>  write a DRAT proof to <path>
@@ -74,7 +80,12 @@ Components (defaults are MiniSat 2.2's):
 
 Limits (not in MiniSat's main; prints s UNKNOWN when one is reached):
   -conf-budget=<int64> [0, imax] stop after about this many conflicts (default: none)
-  -prop-budget=<int64> [0, imax] stop after about this many propagations (default: none)";
+  -prop-budget=<int64> [0, imax] stop after about this many propagations (default: none)
+  -time-limit=<double> (0, inf)  stop after this many seconds, wall clock (default: none)
+
+Output:
+  -verb=<int32> [0, 2]         0 = answer only, 1 = statistics, 2 = progress table (default: 1)
+  -stats-json=<path>           write the answer and the statistics as JSON to <path>";
 
 /// The decision heuristic chosen with `-branch`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -126,16 +137,31 @@ impl Components {
     }
 }
 
-/// The search limits chosen with `-conf-budget` and `-prop-budget`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The search limits chosen with `-conf-budget`, `-prop-budget` and `-time-limit`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Budgets {
     conflicts: Option<u64>,
     propagations: Option<u64>,
+    /// Seconds of wall-clock time from the start of the program.
+    time: Option<f64>,
 }
 
 impl Budgets {
     fn any(&self) -> bool {
-        self.conflicts.is_some() || self.propagations.is_some()
+        self.conflicts.is_some() || self.propagations.is_some() || self.time.is_some()
+    }
+}
+
+/// What is printed: `-verb` and `-stats-json`.
+#[derive(Clone, Debug, PartialEq)]
+struct Report {
+    verb: i32,
+    stats_json: Option<String>,
+}
+
+impl Default for Report {
+    fn default() -> Self {
+        Report { verb: 1, stats_json: None }
     }
 }
 
@@ -186,10 +212,11 @@ fn parse_proof_options(args: &[String]) -> Result<(ProofOptions, Vec<String>), S
 }
 
 /// Parses MiniSat-style options; returns the options and the remaining arguments.
-fn parse_options(args: &[String]) -> Result<(SolverOptions, Components, Budgets, Vec<String>), String> {
+fn parse_options(args: &[String]) -> Result<(SolverOptions, Components, Budgets, Report, Vec<String>), String> {
     let mut o = SolverOptions::default();
     let mut comp = Components::default();
     let mut budgets = Budgets::default();
+    let mut report = Report::default();
     let mut rest = Vec::new();
     for a in args {
         let Some(body) = a.strip_prefix('-').filter(|b| !b.is_empty()) else {
@@ -280,20 +307,27 @@ fn parse_options(args: &[String]) -> Result<(SolverOptions, Components, Budgets,
             "reduce-inc" => o.reduce_inc = int(0, i32::MAX)? as u64,
             "conf-budget" => budgets.conflicts = Some(int64()?),
             "prop-budget" => budgets.propagations = Some(int64()?),
+            "time-limit" => budgets.time = Some(double(0.0, false, f64::INFINITY, false)?),
+            "verb" => report.verb = int(0, 2)?,
+            "stats-json" => {
+                let path = value.filter(|v| !v.is_empty()).ok_or_else(|| format!("option -{name} needs a path"))?;
+                report.stats_json = Some(path.to_string());
+            }
             _ => return Err(format!("unknown option {a}")),
         }
     }
-    Ok((o, comp, budgets, rest))
+    Ok((o, comp, budgets, report, rest))
 }
 
 fn main() -> ExitCode {
+    let start = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let parsed = parse_proof_options(&args).and_then(|(p, rest)| parse_options(&rest).map(|(o, c, b, a)| (p, o, c, b, a)));
-    let (proof_opts, opts, comp, budgets, args) = match parsed {
+    let parsed = parse_proof_options(&args).and_then(|(p, rest)| parse_options(&rest).map(|(o, c, b, r, a)| (p, o, c, b, r, a)));
+    let (proof_opts, opts, comp, budgets, report, args) = match parsed {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}\n{USAGE}");
@@ -345,6 +379,8 @@ fn main() -> ExitCode {
         opts,
         comp,
         budgets,
+        report,
+        start,
     };
     let code = match run(input, proof, &mut out) {
         Ok(code) => code,
@@ -369,6 +405,9 @@ struct Input<'a> {
     opts: SolverOptions,
     comp: Components,
     budgets: Budgets,
+    report: Report,
+    /// When the program started (`-time-limit` counts from here).
+    start: Instant,
 }
 
 /// Picks the monomorphised solver for the component choice.
@@ -398,13 +437,18 @@ fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
         opts,
         comp,
         budgets,
+        report,
+        start,
     } = input;
+    let stats_lines = report.verb >= 1;
     for w in warnings {
         writeln!(out, "c warning: {w}")?;
     }
-    writeln!(out, "c variables:    {}", cnf.num_vars)?;
-    writeln!(out, "c clauses:      {}", cnf.clauses.len())?;
-    writeln!(out, "c parse time:   {parse_secs:.6} s")?;
+    if stats_lines {
+        writeln!(out, "c variables:    {}", cnf.num_vars)?;
+        writeln!(out, "c clauses:      {}", cnf.clauses.len())?;
+        writeln!(out, "c parse time:   {parse_secs:.6} s")?;
+    }
 
     // As MiniSat's `core/Main.cc` with `Dimacs.h`: `readClause` creates variables
     // on demand, up to the largest index seen so far, before each clause is added
@@ -413,6 +457,12 @@ fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
     let mut solver = Solver::<B, R, D>::with_components(opts);
     if let Some(p) = proof {
         solver.set_proof(Box::new(p));
+    }
+    if report.verb >= 2 {
+        // MiniSat prints the table with `printf`, to stdout; here each line is a
+        // `c` line, written (and flushed) as it comes, after what is buffered.
+        out.flush()?;
+        solver.set_progress(Box::new(ProgressTable::new(io::stdout(), "c ")));
     }
     for clause in &cnf.clauses {
         for l in clause {
@@ -424,7 +474,7 @@ fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
     }
 
     // Main.cc then calls `simplify()` and reports UNSAT ("Solved by unit
-    // propagation") if it fails, before calling `solveLimited`. Without a budget
+    // propagation") if it fails, before calling `solveLimited`. Without a limit
     // the search is `solve`; with one, `solve_limited` (`None` = UNKNOWN).
     let solve_start = Instant::now();
     let result = if !solver.simplify() {
@@ -432,6 +482,13 @@ fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
     } else if budgets.any() {
         solver.set_conflict_budget(budgets.conflicts);
         solver.set_propagation_budget(budgets.propagations);
+        // The time limit counts from the start of the program: what parsing and
+        // loading took is subtracted (an exhausted limit stops at the first check).
+        solver.set_time_budget(
+            budgets
+                .time
+                .map(|t| Duration::try_from_secs_f64(t).unwrap_or(Duration::MAX).saturating_sub(start.elapsed())),
+        );
         solver.solve_limited(&[])
     } else {
         Some(solver.solve())
@@ -441,23 +498,31 @@ fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
     // after the answer (exit code 1).
     let proof_result = solver.flush_proof();
     drop(solver.take_proof());
+    drop(solver.take_progress());
 
     let stats = solver.stats();
-    writeln!(out, "c components:   {}", comp.names())?;
-    writeln!(out, "c solver vars:  {}", solver.num_vars())?;
-    writeln!(out, "c decisions:    {}", stats.decisions)?;
-    writeln!(out, "c rnd decisions: {}", stats.rnd_decisions)?;
-    writeln!(out, "c propagations: {}", stats.propagations)?;
-    writeln!(out, "c conflicts:    {}", stats.conflicts)?;
-    writeln!(out, "c learnts:      {}", stats.learnts)?;
-    writeln!(out, "c learnt lits:  {}", stats.learnt_literals)?;
-    writeln!(out, "c max lits:     {}", stats.max_literals)?;
-    writeln!(out, "c restarts:     {}", stats.restarts)?;
-    writeln!(out, "c reduce dbs:   {}", stats.reduce_dbs)?;
-    writeln!(out, "c removed lrnt: {}", stats.removed_learnts)?;
-    writeln!(out, "c gcs:          {}", stats.gcs)?;
-    writeln!(out, "c solve time:   {solve_secs:.6} s")?;
+    if stats_lines {
+        writeln!(out, "c components:   {}", comp.names())?;
+        writeln!(out, "c solver vars:  {}", solver.num_vars())?;
+        writeln!(out, "c decisions:    {}", stats.decisions)?;
+        writeln!(out, "c rnd decisions: {}", stats.rnd_decisions)?;
+        writeln!(out, "c propagations: {}", stats.propagations)?;
+        writeln!(out, "c conflicts:    {}", stats.conflicts)?;
+        writeln!(out, "c learnts:      {}", stats.learnts)?;
+        writeln!(out, "c learnt lits:  {}", stats.learnt_literals)?;
+        writeln!(out, "c max lits:     {}", stats.max_literals)?;
+        writeln!(out, "c restarts:     {}", stats.restarts)?;
+        writeln!(out, "c reduce dbs:   {}", stats.reduce_dbs)?;
+        writeln!(out, "c removed lrnt: {}", stats.removed_learnts)?;
+        writeln!(out, "c gcs:          {}", stats.gcs)?;
+        writeln!(out, "c solve time:   {solve_secs:.6} s")?;
+    }
 
+    let (answer, code) = match result {
+        Some(SolveResult::Sat) => ("SATISFIABLE", 10),
+        Some(SolveResult::Unsat) => ("UNSATISFIABLE", 20),
+        None => ("UNKNOWN", 0),
+    };
     match result {
         Some(SolveResult::Sat) => {
             // Variables declared in the header but never used are unknown to the
@@ -467,18 +532,64 @@ fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
             if let Err(i) = check_model(cnf, &model) {
                 panic!("internal error: model falsifies clause #{i} (0-based)");
             }
-            writeln!(out, "s SATISFIABLE")?;
+            writeln!(out, "s {answer}")?;
             write_model(out, &model)?;
         }
-        Some(SolveResult::Unsat) => writeln!(out, "s UNSATISFIABLE")?,
-        None => writeln!(out, "s UNKNOWN")?,
+        _ => writeln!(out, "s {answer}")?,
     }
     proof_result.map_err(|e| io::Error::new(e.kind(), format!("writing the proof failed: {e}")))?;
-    Ok(match result {
-        Some(SolveResult::Sat) => 10,
-        Some(SolveResult::Unsat) => 20,
-        None => 0,
-    })
+    if let Some(path) = &report.stats_json {
+        let json = stats_json(&StatsReport {
+            answer,
+            exit_code: code,
+            cnf,
+            solver_vars: solver.num_vars(),
+            components: &comp.names(),
+            budgets,
+            parse_secs,
+            solve_secs,
+            stats_json: &stats.to_json(),
+        });
+        std::fs::write(path, json + "\n").map_err(|e| io::Error::new(e.kind(), format!("writing {path} failed: {e}")))?;
+    }
+    Ok(code)
+}
+
+/// What `-stats-json` writes.
+struct StatsReport<'a> {
+    answer: &'a str,
+    exit_code: u8,
+    cnf: &'a Cnf,
+    solver_vars: usize,
+    components: &'a str,
+    budgets: Budgets,
+    parse_secs: f64,
+    solve_secs: f64,
+    /// `Stats::to_json`.
+    stats_json: &'a str,
+}
+
+/// The `-stats-json` object (hand-written JSON; every string here is plain ASCII
+/// without quotes or backslashes, so nothing needs escaping).
+fn stats_json(r: &StatsReport<'_>) -> String {
+    fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
+        v.map_or_else(|| "null".to_string(), |x| x.to_string())
+    }
+    format!(
+        "{{\"result\":\"{}\",\"exit_code\":{},\"variables\":{},\"clauses\":{},\"solver_vars\":{},\"components\":\"{}\",\"conf_budget\":{},\"prop_budget\":{},\"time_limit\":{},\"parse_time\":{:.6},\"solve_time\":{:.6},\"stats\":{}}}",
+        r.answer,
+        r.exit_code,
+        r.cnf.num_vars,
+        r.cnf.clauses.len(),
+        r.solver_vars,
+        r.components,
+        opt(r.budgets.conflicts),
+        opt(r.budgets.propagations),
+        opt(r.budgets.time),
+        r.parse_secs,
+        r.solve_secs,
+        r.stats_json
+    )
 }
 
 /// Writes `v` lines no wider than about [`LINE_WIDTH`] characters, ending with `0`.
