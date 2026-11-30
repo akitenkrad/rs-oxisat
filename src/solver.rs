@@ -53,6 +53,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod simp;
+
+pub use simp::{SimpOptions, SimpStats};
+
 /// The outcome of [`Solver::solve`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SolveResult {
@@ -421,6 +425,8 @@ pub struct Models<'a, B: BranchHeuristic = Vsids, R: RestartPolicy = Luby, D: Re
     vars: Vec<Var>,
     selector: Lit,
     done: bool,
+    /// Variables this enumeration froze (see [`Solver::models`]); thawed on drop.
+    thaw: Vec<Var>,
 }
 
 impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Iterator for Models<'_, B, R, D> {
@@ -445,6 +451,9 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Iterator for Mode
 impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Drop for Models<'_, B, R, D> {
     fn drop(&mut self) {
         self.solver.release_selector(self.selector);
+        for &v in &self.thaw {
+            self.solver.thaw(v);
+        }
     }
 }
 
@@ -626,6 +635,11 @@ pub struct Solver<B: BranchHeuristic = Vsids, R: RestartPolicy = Luby, D: Reduct
     /// `learntsize_adjust_cnt`, kept apart from the reduction policy's).
     progress_confl: f64,
     progress_cnt: i32,
+
+    /// The preprocessor (MiniSat's `SimpSolver` state), if enabled with
+    /// [`Solver::enable_preprocessing`]. `None` costs the default solver one
+    /// branch in `new_var`, `add_clause`, `solve`, `simplify` and garbage collection.
+    simp: Option<Box<simp::Simp>>,
 }
 
 impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Default for Solver<B, R, D> {
@@ -764,6 +778,7 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
             progress: ProgressSlot(None),
             progress_confl: 0.0,
             progress_cnt: 0,
+            simp: None,
         }
     }
 
@@ -908,6 +923,9 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
             self.lbd_stamp.push(0);
         }
         self.branch.new_var(v, true, &mut self.random_seed);
+        if self.simp.is_some() {
+            self.simp_new_var(v);
+        }
         v
     }
 
@@ -935,8 +953,14 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     ///
     /// Returns `false` if the clause set is now known to be UNSAT.
     ///
+    /// With the preprocessor on ([`Solver::enable_preprocessing`]), a clause
+    /// that contains an eliminated variable first brings the variable back (see
+    /// [`Solver::is_eliminated`]).
+    ///
     /// # Panics
-    /// If a literal refers to a variable not created with [`Solver::new_var`].
+    /// If a literal refers to a variable not created with [`Solver::new_var`];
+    /// if a literal's variable is eliminated while a proof sink is set (see
+    /// [`Solver::is_eliminated`]).
     pub fn add_clause(&mut self, lits: &[Lit]) -> bool {
         assert_eq!(self.decision_level(), 0, "add_clause must be called at decision level 0");
         if !self.ok {
@@ -945,6 +969,18 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
         for l in lits {
             assert!(l.var().index() < self.num_vars(), "literal {l} uses an undeclared variable");
         }
+        if self.simp.is_some() {
+            self.revive_lits(lits);
+            return self.simp_add_clause(lits, false);
+        }
+        self.add_clause_core(lits, false)
+    }
+
+    /// MiniSat's `Solver::addClause_` (the caller has checked `ok` and the
+    /// variables). `derived`: the clause is not an input clause but one the
+    /// preprocessor derived (a resolvent), so the proof gets the clause as
+    /// stored (after level-0 simplification) as a lemma, and no deletion.
+    fn add_clause_core(&mut self, lits: &[Lit], derived: bool) -> bool {
         let mut ps = lits.to_vec();
         ps.sort_unstable();
         // As MiniSat: `p` is the last kept literal; sorting puts `x`, `¬x` side by side.
@@ -971,7 +1007,14 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
         // literals is added in its short form and the original is deleted. If
         // nothing is left, the short form is the empty clause and the proof ends
         // there (the deletion is left out).
-        if dropped_false && let Some(proof) = self.proof.0.as_mut() {
+        if derived {
+            if let Some(proof) = self.proof.0.as_mut() {
+                proof.add(&ps);
+                if ps.is_empty() {
+                    self.proof_empty_written = true;
+                }
+            }
+        } else if dropped_false && let Some(proof) = self.proof.0.as_mut() {
             proof.add(&ps);
             if ps.is_empty() {
                 self.proof_empty_written = true;
@@ -1049,8 +1092,18 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// after a budget, so that it can be retried (for example after a reset) or
     /// given up.
     ///
+    /// # Preprocessing
+    ///
+    /// With the preprocessor on ([`Solver::enable_preprocessing`]), the call
+    /// first runs [`Solver::eliminate`] (see [`Solver::set_simp_on_solve`]) with
+    /// the variables of the assumptions frozen for the call, as MiniSat's
+    /// `SimpSolver::solve`; an assumption on an eliminated variable revives it
+    /// (see [`Solver::is_eliminated`]). On SAT the model is extended to the
+    /// eliminated variables.
+    ///
     /// # Panics
-    /// If an assumption refers to a variable not created with [`Solver::new_var`].
+    /// If an assumption refers to a variable not created with [`Solver::new_var`];
+    /// if an assumption's variable must be revived while a proof sink is set.
     ///
     /// ```
     /// use oxisat::{SolveResult, Solver};
@@ -1240,6 +1293,14 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// [`Solver::within_budget`] fails; without, never returns `None`, and the
     /// search does not test the limits at all.
     fn solve_internal<const LIMITED: bool>(&mut self, assumptions: &[Lit]) -> Option<SolveResult> {
+        if self.simp.is_some() {
+            return self.simp_solve::<LIMITED>(assumptions);
+        }
+        self.solve_core::<LIMITED>(assumptions)
+    }
+
+    /// MiniSat's `Solver::solve_()`: the search, without the preprocessor's part.
+    fn solve_core<const LIMITED: bool>(&mut self, assumptions: &[Lit]) -> Option<SolveResult> {
         self.model.clear();
         self.conflict.clear();
         if !self.ok {
@@ -1343,6 +1404,10 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
 
     /// The satisfying assignment from the last successful [`Solver::solve`] or
     /// [`Solver::solve_with`], indexed by variable. Empty if the last call was UNSAT.
+    ///
+    /// With the preprocessor ([`Solver::enable_preprocessing`]), the values of
+    /// the eliminated variables are computed from the clauses removed with them
+    /// (MiniSat's `extendModel`), so the model satisfies the clauses as added.
     pub fn model(&self) -> &[LBool] {
         &self.model
     }
@@ -1374,11 +1439,17 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// has assigned at level 0, `None` otherwise. Not in MiniSat (where
     /// `value(lit)` between calls gives the same). See [`Solver::fixed_literals`].
     ///
+    /// `None` for a variable eliminated by the preprocessor
+    /// ([`Solver::is_eliminated`]).
+    ///
     /// # Panics
     /// If `lit` refers to a variable not created with [`Solver::new_var`].
     pub fn fixed_value(&self, lit: Lit) -> Option<bool> {
         assert!(lit.var().index() < self.num_vars(), "literal {lit} uses an undeclared variable");
         debug_assert_eq!(self.decision_level(), 0);
+        if self.is_eliminated(lit.var()) {
+            return None;
+        }
         self.value(lit).to_bool()
     }
 
@@ -1409,6 +1480,12 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// literal is implied; the list is then only what was assigned before the
     /// contradiction was found, and should not be relied on.
     ///
+    /// With the preprocessor, [`Solver::fixed_value`] is `None` for an eliminated
+    /// variable. Learnt clauses that contain a variable are kept when it is
+    /// eliminated (as in MiniSat), so in an incremental run such a clause can
+    /// still fix it at level 0; this list (a slice of the trail) then shows that
+    /// literal, which is implied by the clause set all the same.
+    ///
     /// ```
     /// use oxisat::Solver;
     /// let mut s = Solver::new();
@@ -1437,6 +1514,9 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// - [`Solver::release_selector`]: adds the unit clause `¬s`, which disables the
     ///   guarded clauses for good (`simplify` then removes them as satisfied).
     ///
+    /// With the preprocessor the selector's variable is frozen
+    /// ([`Solver::freeze`]), so that it is never eliminated.
+    ///
     /// A selector must appear only through these methods (negated in clauses,
     /// positive in assumptions). Then every guarded clause and the final `¬s`
     /// are RAT on `¬s` (no clause contains `s`), and the methods write them to
@@ -1455,7 +1535,9 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// assert_eq!(s.solve_with(&[x.neg_lit()]), SolveResult::Sat);
     /// ```
     pub fn new_selector(&mut self) -> Lit {
-        self.new_var().pos_lit()
+        let v = self.new_var();
+        self.freeze(v);
+        v.pos_lit()
     }
 
     /// Adds the clause `¬selector ∨ lits`: `lits` holds only while `selector` is
@@ -1486,6 +1568,10 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
         for l in c {
             assert!(l.var().index() < self.num_vars(), "literal {l} uses an undeclared variable");
         }
+        if self.ok && self.simp.is_some() {
+            // Before the lemma goes to the proof (which makes revival panic).
+            self.revive_lits(c);
+        }
         if self.ok
             && let Some(p) = self.proof.0.as_mut()
         {
@@ -1511,7 +1597,10 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     ///
     /// The clause set is not changed (the calls only add learnt clauses);
     /// afterwards [`Solver::model`] and [`Solver::conflict`] are those of the last
-    /// internal call. [`Solver::minimize_core_limited`] is the version under the
+    /// internal call. With the preprocessor, the variables of `assumptions` are
+    /// frozen for all the calls (eliminated ones are revived first; see
+    /// [`Solver::is_eliminated`]) and thawed afterwards, unless they were frozen
+    /// before. [`Solver::minimize_core_limited`] is the version under the
     /// budgets.
     ///
     /// ```
@@ -1552,6 +1641,17 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     }
 
     fn minimize_core_internal<const LIMITED: bool>(&mut self, assumptions: &[Lit]) -> CoreResult {
+        // With the preprocessor, the assumptions stay frozen for all the calls, so
+        // that none of them is eliminated between two calls.
+        let thaw = self.freeze_for_call(assumptions.iter().map(|l| l.var()));
+        let r = self.minimize_core_calls::<LIMITED>(assumptions);
+        for v in thaw {
+            self.thaw(v);
+        }
+        r
+    }
+
+    fn minimize_core_calls<const LIMITED: bool>(&mut self, assumptions: &[Lit]) -> CoreResult {
         let solve = |s: &mut Self, a: &[Lit]| if LIMITED { s.solve_limited(a) } else { Some(s.solve_with(a)) };
         match solve(self, assumptions) {
             None => return CoreResult::Unknown,
@@ -1659,9 +1759,16 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// projection, include it. If the clause set itself is UNSAT, the iterator
     /// is empty and the solver stays not [`okay`](Solver::okay).
     ///
+    /// With the preprocessor, the enumerated variables are frozen while the
+    /// iterator lives and thawed when it is dropped (unless they were frozen
+    /// before); eliminated ones are revived first (see
+    /// [`Solver::is_eliminated`]). Without a projection every variable is
+    /// enumerated, so every eliminated variable is revived.
+    ///
     /// # Panics
     /// If an assumption or a projected variable was not created with
-    /// [`Solver::new_var`].
+    /// [`Solver::new_var`]; if a projected variable must be revived while a
+    /// proof sink is set.
     pub fn models<'a>(&'a mut self, assumptions: &[Lit], projection: Option<&[Var]>) -> Models<'a, B, R, D> {
         for v in projection.unwrap_or(&[]) {
             assert!(v.index() < self.num_vars(), "projected variable {v} was not created");
@@ -1670,6 +1777,7 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
             Some(p) => p.to_vec(),
             None => (0..self.num_vars() as u32).map(Var).collect(),
         };
+        let thaw = self.freeze_for_call(vars.iter().copied());
         let selector = self.new_selector();
         let mut assumptions = assumptions.to_vec();
         assumptions.push(selector);
@@ -1679,6 +1787,7 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
             vars,
             selector,
             done: false,
+            thaw,
         }
     }
 
@@ -1706,7 +1815,8 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
 
         // Remove satisfied clauses.
         self.remove_satisfied(true);
-        if self.opts.remove_satisfied {
+        // MiniSat's `SimpSolver` turns `remove_satisfied` off while it simplifies.
+        if self.opts.remove_satisfied && self.simp.as_ref().is_none_or(|s| !s.use_simplification) {
             self.remove_satisfied(false);
         }
         self.check_garbage();
@@ -1826,8 +1936,13 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// sees that deletion as the deletion of a (pseudo) unit clause, which
     /// `drat-trim` ignores by default.
     fn remove_clause(&mut self, cr: CRef) {
+        self.remove_clause_impl(cr, true);
+    }
+
+    /// [`Solver::remove_clause`]; the deletion goes to the proof if `write_proof`.
+    fn remove_clause_impl(&mut self, cr: CRef, write_proof: bool) {
         debug_assert!(self.decision_level() == 0 || !self.locked(cr), "a locked clause removed above level 0");
-        if let Some(p) = self.proof.0.as_mut() {
+        if write_proof && let Some(p) = self.proof.0.as_mut() {
             p.delete(self.ca.lits(cr));
         }
         self.detach_clause_lazy(cr);
@@ -2346,7 +2461,12 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
 
     /// MiniSat's `checkGarbage()`.
     fn check_garbage(&mut self) {
-        if self.ca.wasted() as f64 > self.ca.len_words() as f64 * self.opts.garbage_frac {
+        self.check_garbage_frac(self.opts.garbage_frac);
+    }
+
+    /// MiniSat's `checkGarbage(gf)`.
+    fn check_garbage_frac(&mut self, gf: f64) {
+        if self.ca.wasted() as f64 > self.ca.len_words() as f64 * gf {
             self.garbage_collect();
         }
     }
@@ -2355,6 +2475,12 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// for the live words, then swaps it in.
     fn garbage_collect(&mut self) {
         let mut to = ClauseAllocator::with_capacity(self.ca.len_words() - self.ca.wasted());
+        if self.simp.is_some() {
+            // MiniSat's `SimpSolver::garbageCollect`.
+            self.clean_up_clauses();
+            to.extra_clause_field = self.ca.extra_clause_field;
+            self.simp_reloc(&mut to);
+        }
         self.reloc_all(&mut to);
         self.ca = to;
         self.stats.gcs += 1;
@@ -2381,7 +2507,7 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
         for i in 0..self.trail.len() {
             let v = self.trail[i].var().index();
             if let Some(r) = self.reason[v].get() {
-                if self.ca.reloced(r) || self.locked(r) {
+                if self.ca.reloced(r) || (!self.ca.deleted(r) && self.locked(r)) {
                     let mut r = r;
                     self.ca.reloc(&mut r, to);
                     self.reason[v] = r;
@@ -2433,7 +2559,11 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
         }
         assert_eq!(clause_lits, self.clauses_literals, "clauses_literals");
         assert_eq!(learnt_lits, self.learnts_literals, "learnts_literals");
-        assert_eq!(words, self.ca.len_words() - self.ca.wasted(), "live words vs arena accounting");
+        assert_eq!(
+            words,
+            self.ca.len_words() - self.ca.wasted() - self.ca.lost(),
+            "live words vs arena accounting"
+        );
 
         let mut actual: Vec<(usize, CRef)> = Vec::new();
         for (li, ws) in self.watches.iter().enumerate() {
@@ -2451,6 +2581,11 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
         assert_eq!(actual, expected, "watch lists vs clause database");
 
         for &p in &self.trail {
+            // The preprocessor strengthens clauses in place, also reasons of
+            // level-0 literals (as MiniSat), which are never read.
+            if self.simp.is_some() && self.level[p.var().index()] == 0 {
+                continue;
+            }
             if let Some(r) = self.reason[p.var().index()].get() {
                 assert!(!self.ca.deleted(r) && !self.ca.reloced(r), "reason of {p} is not live");
                 assert_eq!(self.ca.lits(r)[0], p, "reason of {p} does not have it at c[0]");

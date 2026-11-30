@@ -5,7 +5,13 @@
 oxisat is checked in three independent ways: the Rust test suite (answers, models,
 learnt clauses and proofs against built-in oracles), instance-by-instance comparison
 with the C++ MiniSat 2.2.0 core solver (the search statistics must be identical), and
-DRAT proof checking with drat-trim.
+DRAT proof checking with drat-trim. The preprocessor (`-pre`) is compared in the same
+way with the C++ MiniSat 2.2.0 `simp` solver.
+
+In short: **the default search equals MiniSat's core solver; with `-pre` it equals
+MiniSat's `simp` solver; the revival of eliminated variables is an extension that
+MiniSat does not have** (it is checked against the reference DPLL and against oxisat
+without the preprocessor, since there is nothing in MiniSat to compare it with).
 
 ## Test suite
 
@@ -28,6 +34,7 @@ cargo clippy --all-targets -- -D warnings
 | `tests/core.rs` | `minimize_core`: the core is a subset of the assumptions, UNSAT, and minimal (each literal removed, the rest is SAT, by the reference DPLL), on 300 random cases; `None` exactly for SAT, an empty core for an UNSAT clause set; under a budget a stopped check keeps its literal and reports `minimal: false` |
 | `tests/enumerate.rs` | `enumerate_models` / `models`: the models equal a brute-force enumeration, with and without a projection and under assumptions, each found once; after an enumeration (also a stopped one) the solutions are back; with a proof, an UNSAT answer found after enumerating is VERIFIED by drat-trim in its backward and forward (`-f`, every lemma checked) modes; selectors switch clauses on and off |
 | `tests/progress.rs` | `set_progress`: answers and statistics equal those without a sink, for three component combinations; rows come after conflicts 100, 250, 475, ... of every call, between `solve_start` and `solve_end`, also for a stopped call |
+| `tests/simp.rs` | the preprocessor: on 400 random small CNFs per option set (default, `eliminate(true)`, `asymm`, `rcheck`, `grow` without limits, no elimination, constant garbage collection), the answer equals the reference DPLL's and every model satisfies the original clauses, eliminated variables included; `solve` eliminating by itself; frozen variables as assumptions over many calls equal a solver without the preprocessor and need no revival; assumptions and new clauses on eliminated variables revive them (also recursively, checked on a hand-made chain) with the same answers as without the preprocessor; a revival under a proof sink panics; `models` and `minimize_core` give the same model sets (and brute-force ones) and minimal cores, and restore the frozen state; budgets and the interrupt flag stop and resume; every UNSAT proof passes the RUP checker, and drat-trim verifies 40 library proofs (backward and `-f`) and those of `oxisat -pre --proof`; the `-pre` output lines, JSON members and option ranges |
 | `tests/edge_cases.rs`, `tests/cli.rs` | corner cases of the solver and the parser; output format and exit codes of the binary, `-time-limit`, the `-verb` levels (level 1 is the default output) and the `-stats-json` file (parsed and compared with the `c` lines) |
 
 splr is a dev-dependency only. The tests that use SATLIB files or drat-trim look for
@@ -42,6 +49,8 @@ committed):
 |---|---|---|
 | `bench/satlib/<set>/` | SATLIB benchmark instances | `scripts/fetch-satlib.sh` (below) |
 | `bench/minisat-2.2.0/core/minisat_release` | the C++ MiniSat 2.2.0 core solver | download the MiniSat 2.2.0 source release into `bench/minisat-2.2.0`, then build the release binary of `core` (`make r` in `core/` with `MROOT` set to the source directory). Recent compilers may need two small portability fixes to the 2.2.0 source (a default argument on a `friend` declaration of `mkLit` in `core/SolverTypes.h`, and a missing `memUsedPeak` on macOS in `utils/System.cc`); they do not affect the search. `MINISAT_CPP=<path>` points `compare-minisat.sh` at a binary elsewhere |
+| `bench/minisat-2.2.0/simp/minisat_release` | the C++ MiniSat 2.2.0 `simp` solver (variable elimination) | in the same source tree, `make r` in `simp/` with `MROOT` set. `MINISAT_SIMP_CPP=<path>` points `compare-minisat-simp.sh` elsewhere |
+| `bench/minisat-simp-stats/minisat_simp_stats` | the same `simp` solver, printing the number of eliminated variables | a copy of `simp/Main.cc` with `printf("eliminated vars       : %d\n", S.eliminated_vars);` after each `printStats(S);`, compiled and linked with the objects of the `simp` build (`g++ -O3 -D NDEBUG -D __STDC_LIMIT_MACROS -D __STDC_FORMAT_MACROS -I<minisat> -c Main.cc`, then linked with `simp/SimpSolver.or`, `core/Solver.or`, `utils/Options.or`, `utils/System.or` and `-lz`). The search is untouched; only the line is added. `compare-minisat-simp.sh` prefers it when present |
 | `bench/drat-trim/drat-trim` | the drat-trim proof checker | clone drat-trim into `bench/drat-trim` and build it with `make` |
 
 ### SATLIB
@@ -101,6 +110,49 @@ uf50-218: 1000 instances (1000 SAT by C++)
 
 `TIMEOUT=<seconds>` kills runs that take longer (counted as failures). The sets
 compared and the full results are in [benchmarks.md](benchmarks.md).
+
+### `scripts/compare-minisat-simp.sh`: exactness against MiniSat simp
+
+```bash
+scripts/compare-minisat-simp.sh bench/satlib/uuf50-218
+scripts/compare-minisat-simp.sh bench/satlib/flat200-479 -asymm
+```
+
+As `compare-minisat.sh`, but against the C++ `simp` solver, with `-pre` added to
+oxisat's options (MiniSat's `simp` preprocesses by default). It also compares the number
+of eliminated variables when the C++ binary prints it (see the table above). Results go
+to `bench/compare/simp_<set>.tsv`.
+
+With MiniSat simp's default options, on the 12 SATLIB sets of
+[benchmarks.md](benchmarks.md) (5,387 instances), every instance has the same answer and
+identical conflict, decision and propagation counts and the same number of eliminated
+variables:
+
+| set | instances | identical (conflicts, decisions, propagations, eliminated) | total conflicts (both) |
+|---|---|---|---|
+| uf20-91 | 1000 | 1000 | 4,882 |
+| uf50-218 | 1000 | 1000 | 28,183 |
+| uuf50-218 | 1000 | 1000 | 61,974 |
+| uf100-430 | 1000 | 1000 | 215,895 |
+| uuf100-430 | 1000 | 1000 | 475,463 |
+| uf250-1065 | 100 | 100 | 13,615,242 |
+| uuf250-1065 | 100 | 100 | 44,612,234 |
+| flat200-479 | 100 | 100 | 51,975 |
+| aim | 72 | 72 | 804 |
+| ais | 4 | 4 | 128 |
+| blocksworld | 7 | 7 | 898 |
+| logistics | 4 | 4 | 554 |
+
+The non-default preprocessing options were compared on uf50-218, uuf50-218,
+flat200-479, aim, ais, blocksworld and logistics (2,187 instances each): `-asymm`,
+`-rcheck`, `-no-elim`, `-grow=2 -cl-lim=-1` and `-sub-lim=5 -simp-gc-frac=0.01` are
+identical on every instance as well. The default comparison against the core solver
+(`compare-minisat.sh`, without `-pre`) is unchanged by the preprocessor: all three counts
+identical on all 5,387 instances.
+
+Proofs with `-pre`: `scripts/check-drat.sh <set> -j 8 -pre` gives `s VERIFIED` from
+drat-trim on 1000/1000 of uuf50-218, 1000/1000 of uuf100-430 and 24/24 UNSAT of aim,
+with the same counts with and without the proof.
 
 ### `scripts/check-drat.sh`: DRAT proofs
 

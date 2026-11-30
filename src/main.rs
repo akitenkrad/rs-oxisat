@@ -24,6 +24,13 @@
 //! versions), 2 also MiniSat's progress table, as `c` lines on stdout, while
 //! solving. `-stats-json=<path>` writes the answer and the statistics as JSON.
 //!
+//! Variable elimination, MiniSat 2.2's `simp` preprocessor, is switched on with
+//! `-pre` (off by default, unlike MiniSat's `simp` binary, so that the default
+//! output stays that of MiniSat's `core`), with MiniSat's `simp` options
+//! `-elim`, `-asymm`, `-rcheck`, `-grow`, `-cl-lim`, `-sub-lim` and
+//! `-simp-gc-frac`. With `-pre` the solver eliminates once after loading
+//! (`Solver::eliminate(true)`, as `simp/Main.cc`), then searches.
+//!
 //! A DRAT proof is written with `--proof <path>` (or `--proof=<path>`), in the
 //! format given by `--proof-format text|binary` (default `text`). These two
 //! options use a double dash, so they cannot clash with MiniSat's single-dash
@@ -42,7 +49,7 @@ use std::time::{Duration, Instant};
 use oxisat::dimacs::{self, Cnf};
 use oxisat::{
     ActivityReduction, BranchHeuristic, DratFormat, DratWriter, Glucose, LBool, LbdReduction, Luby, ProgressTable, ReductionPolicy, RestartPolicy,
-    SolveResult, Solver, SolverOptions, Vmtf, Vsids, check_model,
+    SimpOptions, SolveResult, Solver, SolverOptions, Vmtf, Vsids, check_model,
 };
 
 const LINE_WIDTH: usize = 80;
@@ -77,6 +84,16 @@ Components (defaults are MiniSat 2.2's):
   -glucose-r=<double> (0, inf) glucose blocking factor R (default: 1.4)
   -reduce-first=<int32> [1, imax] lbd: conflicts before the first reduction (default: 2000)
   -reduce-inc=<int32> [0, imax]   lbd: interval growth in conflicts (default: 300)
+
+Preprocessing (MiniSat 2.2 simp; off by default here, on by default in MiniSat simp):
+  -pre, -no-pre                variable elimination before the search (default: off)
+  -elim, -no-elim              perform variable elimination (default: on)
+  -asymm, -no-asymm            shrink clauses by asymmetric branching (default: off)
+  -rcheck, -no-rcheck          check if a clause is already implied (default: off)
+  -grow=<int32>                allow elimination to grow the clause count by this (default: 0)
+  -cl-lim=<int32> [-1, imax]   no resolvent longer than this; -1 = no limit (default: 20)
+  -sub-lim=<int32> [-1, imax]  no subsumption against longer clauses; -1 = no limit (default: 1000)
+  -simp-gc-frac=<double> (0, inf) wasted fraction that triggers GC while preprocessing (default: 0.5)
 
 Limits (not in MiniSat's main; prints s UNKNOWN when one is reached):
   -conf-budget=<int64> [0, imax] stop after about this many conflicts (default: none)
@@ -165,6 +182,13 @@ impl Default for Report {
     }
 }
 
+/// The preprocessing options: `-pre` and MiniSat's `simp` options.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Pre {
+    on: bool,
+    opts: SimpOptions,
+}
+
 /// The proof options: the path and the format.
 #[derive(Debug, Default, PartialEq)]
 struct ProofOptions {
@@ -212,8 +236,10 @@ fn parse_proof_options(args: &[String]) -> Result<(ProofOptions, Vec<String>), S
 }
 
 /// Parses MiniSat-style options; returns the options and the remaining arguments.
-fn parse_options(args: &[String]) -> Result<(SolverOptions, Components, Budgets, Report, Vec<String>), String> {
+#[allow(clippy::type_complexity)]
+fn parse_options(args: &[String]) -> Result<(SolverOptions, Components, Budgets, Report, Pre, Vec<String>), String> {
     let mut o = SolverOptions::default();
+    let mut pre = Pre::default();
     let mut comp = Components::default();
     let mut budgets = Budgets::default();
     let mut report = Report::default();
@@ -308,6 +334,18 @@ fn parse_options(args: &[String]) -> Result<(SolverOptions, Components, Budgets,
             "conf-budget" => budgets.conflicts = Some(int64()?),
             "prop-budget" => budgets.propagations = Some(int64()?),
             "time-limit" => budgets.time = Some(double(0.0, false, f64::INFINITY, false)?),
+            "pre" => pre.on = flag(true)?,
+            "no-pre" => pre.on = flag(false)?,
+            "elim" => pre.opts.use_elim = flag(true)?,
+            "no-elim" => pre.opts.use_elim = flag(false)?,
+            "asymm" => pre.opts.use_asymm = flag(true)?,
+            "no-asymm" => pre.opts.use_asymm = flag(false)?,
+            "rcheck" => pre.opts.use_rcheck = flag(true)?,
+            "no-rcheck" => pre.opts.use_rcheck = flag(false)?,
+            "grow" => pre.opts.grow = int(i32::MIN, i32::MAX)?,
+            "cl-lim" => pre.opts.clause_lim = int(-1, i32::MAX)?,
+            "sub-lim" => pre.opts.subsumption_lim = int(-1, i32::MAX)?,
+            "simp-gc-frac" => pre.opts.simp_garbage_frac = double(0.0, false, f64::INFINITY, false)?,
             "verb" => report.verb = int(0, 2)?,
             "stats-json" => {
                 let path = value.filter(|v| !v.is_empty()).ok_or_else(|| format!("option -{name} needs a path"))?;
@@ -316,7 +354,7 @@ fn parse_options(args: &[String]) -> Result<(SolverOptions, Components, Budgets,
             _ => return Err(format!("unknown option {a}")),
         }
     }
-    Ok((o, comp, budgets, report, rest))
+    Ok((o, comp, budgets, report, pre, rest))
 }
 
 fn main() -> ExitCode {
@@ -326,8 +364,8 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let parsed = parse_proof_options(&args).and_then(|(p, rest)| parse_options(&rest).map(|(o, c, b, r, a)| (p, o, c, b, r, a)));
-    let (proof_opts, opts, comp, budgets, report, args) = match parsed {
+    let parsed = parse_proof_options(&args).and_then(|(p, rest)| parse_options(&rest).map(|(o, c, b, r, pre, a)| (p, o, c, b, r, pre, a)));
+    let (proof_opts, opts, comp, budgets, report, pre, args) = match parsed {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}\n{USAGE}");
@@ -380,6 +418,7 @@ fn main() -> ExitCode {
         comp,
         budgets,
         report,
+        pre,
         start,
     };
     let code = match run(input, proof, &mut out) {
@@ -406,6 +445,7 @@ struct Input<'a> {
     comp: Components,
     budgets: Budgets,
     report: Report,
+    pre: Pre,
     /// When the program started (`-time-limit` counts from here).
     start: Instant,
 }
@@ -438,6 +478,7 @@ fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
         comp,
         budgets,
         report,
+        pre,
         start,
     } = input;
     let stats_lines = report.verb >= 1;
@@ -455,6 +496,9 @@ fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
     // (the header's variable count is not used), and every clause is passed to
     // `addClause_` even after the solver became UNSAT.
     let mut solver = Solver::<B, R, D>::with_components(opts);
+    if pre.on {
+        solver.enable_preprocessing(pre.opts);
+    }
     if let Some(p) = proof {
         solver.set_proof(Box::new(p));
     }
@@ -473,11 +517,34 @@ fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
         solver.add_clause(clause);
     }
 
+    // With -pre, as simp/Main.cc: `eliminate(true)` (which starts with
+    // `simplify()`); UNSAT if it fails ("Solved by simplification").
+    let mut simp_secs = None;
+    let simplified = if pre.on {
+        let simp_start = Instant::now();
+        let ok = solver.eliminate(true);
+        let secs = simp_start.elapsed().as_secs_f64();
+        simp_secs = Some(secs);
+        if stats_lines {
+            let words = solver.simp_stats().map_or(0, |s| s.elimclauses_words);
+            if words > 0 {
+                writeln!(out, "c |  Eliminated clauses:     {:10.2} Mb", (words * 4) as f64 / (1024.0 * 1024.0))?;
+            }
+            writeln!(out, "c simp time:    {secs:.6} s")?;
+        }
+        if report.verb >= 2 {
+            out.flush()?;
+        }
+        ok
+    } else {
+        true
+    };
+
     // Main.cc then calls `simplify()` and reports UNSAT ("Solved by unit
     // propagation") if it fails, before calling `solveLimited`. Without a limit
     // the search is `solve`; with one, `solve_limited` (`None` = UNKNOWN).
     let solve_start = Instant::now();
-    let result = if !solver.simplify() {
+    let result = if !simplified || (!pre.on && !solver.simplify()) {
         Some(SolveResult::Unsat)
     } else if budgets.any() {
         solver.set_conflict_budget(budgets.conflicts);
@@ -515,6 +582,9 @@ fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
         writeln!(out, "c reduce dbs:   {}", stats.reduce_dbs)?;
         writeln!(out, "c removed lrnt: {}", stats.removed_learnts)?;
         writeln!(out, "c gcs:          {}", stats.gcs)?;
+        if let Some(ss) = solver.simp_stats() {
+            writeln!(out, "c elim vars:    {}", ss.eliminated_vars)?;
+        }
         writeln!(out, "c solve time:   {solve_secs:.6} s")?;
     }
 
@@ -549,6 +619,7 @@ fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
             parse_secs,
             solve_secs,
             stats_json: &stats.to_json(),
+            simp: solver.simp_stats().map(|s| (s.to_json(), simp_secs.unwrap_or(0.0))),
         });
         std::fs::write(path, json + "\n").map_err(|e| io::Error::new(e.kind(), format!("writing {path} failed: {e}")))?;
     }
@@ -567,6 +638,8 @@ struct StatsReport<'a> {
     solve_secs: f64,
     /// `Stats::to_json`.
     stats_json: &'a str,
+    /// With `-pre`: `SimpStats::to_json` and the preprocessing time.
+    simp: Option<(String, f64)>,
 }
 
 /// The `-stats-json` object (hand-written JSON; every string here is plain ASCII
@@ -575,8 +648,12 @@ fn stats_json(r: &StatsReport<'_>) -> String {
     fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
         v.map_or_else(|| "null".to_string(), |x| x.to_string())
     }
+    let simp = match &r.simp {
+        Some((json, secs)) => format!(",\"simp_time\":{secs:.6},\"simp\":{json}"),
+        None => String::new(),
+    };
     format!(
-        "{{\"result\":\"{}\",\"exit_code\":{},\"variables\":{},\"clauses\":{},\"solver_vars\":{},\"components\":\"{}\",\"conf_budget\":{},\"prop_budget\":{},\"time_limit\":{},\"parse_time\":{:.6},\"solve_time\":{:.6},\"stats\":{}}}",
+        "{{\"result\":\"{}\",\"exit_code\":{},\"variables\":{},\"clauses\":{},\"solver_vars\":{},\"components\":\"{}\",\"conf_budget\":{},\"prop_budget\":{},\"time_limit\":{},\"parse_time\":{:.6},\"solve_time\":{:.6},\"stats\":{}{}}}",
         r.answer,
         r.exit_code,
         r.cnf.num_vars,
@@ -588,7 +665,8 @@ fn stats_json(r: &StatsReport<'_>) -> String {
         opt(r.budgets.time),
         r.parse_secs,
         r.solve_secs,
-        r.stats_json
+        r.stats_json,
+        simp
     )
 }
 

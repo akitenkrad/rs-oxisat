@@ -2,7 +2,7 @@
 
 [English](README.md) | **日本語**
 
-oxisat は，CDCL SAT ソルバー [MiniSat 2.2](http://minisat.se/) を純粋な Rust に移植した非公式の実装で，学習と研究のために書かれています．MiniSat の作者とは関係ありません．既定の構成では C++ 版 MiniSat 2.2.0 とまったく同じ探索を行い，確認した SATLIB のすべてのインスタンスで，衝突・決定・伝播の回数が一致します．充足不能の DRAT 証明を出力でき，証明は drat-trim で検証できます．決定ヒューリスティック（VSIDS / VMTF），リスタート方針（Luby / Glucose），学習節の削減（activity / LBD）は型パラメータとして差し替えられます．C/C++ のコードやバインディングは使っておらず，ライブラリは依存クレートを持ちません．
+oxisat は，CDCL SAT ソルバー [MiniSat 2.2](http://minisat.se/) を純粋な Rust に移植した非公式の実装で，学習と研究のために書かれています．MiniSat の作者とは関係ありません．既定の構成では C++ 版 MiniSat 2.2.0 とまったく同じ探索を行い，確認した SATLIB のすべてのインスタンスで，衝突・決定・伝播の回数が一致します．充足不能の DRAT 証明を出力でき，証明は drat-trim で検証できます．決定ヒューリスティック（VSIDS / VMTF），リスタート方針（Luby / Glucose），学習節の削減（activity / LBD）は型パラメータとして差し替えられます．MiniSat の `simp` の前処理（変数消去）も選んで使えます（`-pre`）．使ったときの回数は C++ 版 MiniSat の `simp` のバイナリと一致します．C/C++ のコードやバインディングは使っておらず，ライブラリは依存クレートを持ちません．
 
 ## インストールとクイックスタート
 
@@ -36,7 +36,7 @@ assert_eq!(s.solve(), SolveResult::Sat);
 ## ドキュメント
 
 - [コマンドライン](docs/cli.ja.md): すべてのオプション，出力行，出力の詳しさ，統計の JSON，終了コード
-- [ライブラリ](docs/library.ja.md): `Solver`，`SolverOptions`，仮定，予算つき解法（衝突・伝播・時間）とヒューリスティックの初期化，確定した値，選択変数，極小コアとモデルの列挙，証明，進捗表示，コンポーネントの選び方
+- [ライブラリ](docs/library.ja.md): `Solver`，`SolverOptions`，前処理（変数消去），仮定，予算つき解法（衝突・伝播・時間）とヒューリスティックの初期化，確定した値，選択変数，極小コアとモデルの列挙，証明，進捗表示，コンポーネントの選び方
 - [アーキテクチャ](docs/architecture.ja.md): モジュール構成，節アリーナ，監視リテラル，コンポーネントの呼び出し点，unsafe コード
 - [コンポーネント](docs/components.ja.md): 3 つのトレイト，その実装と比較
 - [検証](docs/verification.ja.md): テスト，C++ 版 MiniSat との一致，DRAT の検査

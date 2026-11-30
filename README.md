@@ -8,8 +8,9 @@ With its default configuration it searches exactly as C++ MiniSat 2.2.0: on ever
 instance of the SATLIB sets checked, the conflict, decision and propagation counts are
 identical. It writes DRAT proofs of unsatisfiability that drat-trim verifies, and its
 decision heuristic (VSIDS / VMTF), restart policy (Luby / Glucose) and learnt-clause
-reduction (activity / LBD) are swappable type parameters. No C/C++ code or bindings are
-involved, and the library has no dependencies.
+reduction (activity / LBD) are swappable type parameters. Variable elimination, MiniSat's
+`simp` preprocessor, is opt-in (`-pre`); with it the counts equal those of C++ MiniSat's
+`simp` binary. No C/C++ code or bindings are involved, and the library has no dependencies.
 
 ## Install and quick start
 
@@ -45,7 +46,7 @@ assert_eq!(s.solve(), SolveResult::Sat);
 ## Documentation
 
 - [Command line](docs/cli.md): every option, output lines, verbosity, statistics as JSON and exit codes
-- [Library](docs/library.md): `Solver`, `SolverOptions`, assumptions, limited solving (conflicts, propagations, time) and heuristic reset, fixed values, selectors, minimal cores and model enumeration, proofs, progress reports, choosing components
+- [Library](docs/library.md): `Solver`, `SolverOptions`, preprocessing (variable elimination), assumptions, limited solving (conflicts, propagations, time) and heuristic reset, fixed values, selectors, minimal cores and model enumeration, proofs, progress reports, choosing components
 - [Architecture](docs/architecture.md): modules, clause arena, watches, component hooks, unsafe code
 - [Components](docs/components.md): the three traits, their implementations and a comparison
 - [Verification](docs/verification.md): tests, exactness against C++ MiniSat, DRAT checking

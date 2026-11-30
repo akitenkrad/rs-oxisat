@@ -29,6 +29,11 @@
 //! valid. [`Solver::set_progress`] reports the search as MiniSat's `-verb=1`
 //! table ([`progress`]), and [`Stats::to_json`] writes the statistics as JSON.
 //!
+//! Variable elimination, MiniSat 2.2's `SimpSolver` preprocessor, is opt-in
+//! ([`Solver::enable_preprocessing`], [`SimpOptions`]): [`Solver::eliminate`],
+//! [`Solver::freeze`] and model extension as in MiniSat, plus the revival of
+//! eliminated variables that are used again, which MiniSat does not have.
+//!
 //! DRAT proofs of unsatisfiability ([`proof`]): with [`Solver::set_proof`] the
 //! solver writes every learnt clause, every clause deletion, every clause
 //! shortened at level 0 and the final empty clause, in the textual or binary
@@ -77,5 +82,5 @@ pub use progress::{Progress, ProgressSink, ProgressTable};
 pub use proof::{DratFormat, DratWriter, ProofSink};
 pub use reduction::{ActivityReduction, LbdReduction, ReductionPolicy};
 pub use restart::{Glucose, Luby, RestartPolicy};
-pub use solver::{CoreResult, InterruptHandle, Models, SolveResult, Solver, SolverOptions, Stats};
+pub use solver::{CoreResult, InterruptHandle, Models, SimpOptions, SimpStats, SolveResult, Solver, SolverOptions, Stats};
 pub use types::{LBool, Lit, Var};

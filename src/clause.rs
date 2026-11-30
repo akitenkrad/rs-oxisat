@@ -19,10 +19,15 @@
 //! - bit 2 `B`: `has_lbd`. The clause carries a second extra word, after the
 //!   activity, holding its LBD as a `u32` (phase 8; only learnt clauses of a solver
 //!   whose reduction policy stores LBDs, see [`crate::reduction`]).
-//! - bit 3 `mark`: reserved (MiniSat's 2-bit `mark` field, of which `B` took one bit).
+//! - bit 3 `M`: MiniSat's `mark() == 2`, the temporary mark of the preprocessor's
+//!   `gatherTouchedClauses` (MiniSat's 2-bit `mark` field, of which `D` is the
+//!   value 1 and `B` took no bit of its own).
 //! - bit 4 `X`: `has_extra`. The clause carries one extra word after its literals.
 //!   As in MiniSat's core solver (`extra_clause_field == false`), exactly the learnt
-//!   clauses have it, and it holds the activity as an `f32` (bit pattern).
+//!   clauses have it, and it holds the activity as an `f32` (bit pattern). With
+//!   [`ClauseAllocator::extra_clause_field`] set (the preprocessor, as MiniSat's
+//!   `SimpSolver`), problem clauses have it too, holding their abstraction
+//!   ([`ClauseAllocator::abstraction`]).
 //! - bit 5 `R`: `reloced`. Set on the *old* copy by garbage collection; the first
 //!   literal word then holds the forwarding [`CRef`] into the new arena.
 //! - bits 6–31: number of literals.
@@ -69,6 +74,12 @@ pub struct ClauseAllocator {
     mem: Vec<u32>,
     /// Words of freed clauses still in `mem` (MiniSat's `wasted_`).
     wasted: usize,
+    /// Words left behind by [`ClauseAllocator::strengthen`], which MiniSat does not
+    /// count as wasted either; kept only for the invariant check.
+    lost: usize,
+    /// MiniSat's `extra_clause_field`: problem clauses get an extra word holding
+    /// their abstraction (set while the preprocessor is on).
+    pub extra_clause_field: bool,
 }
 
 impl ClauseAllocator {
@@ -81,11 +92,15 @@ impl ClauseAllocator {
         ClauseAllocator {
             mem: Vec::with_capacity(words),
             wasted: 0,
+            lost: 0,
+            extra_clause_field: false,
         }
     }
 
     /// Stores a clause and returns its reference. A learnt clause gets the extra
-    /// activity word, initialised to `0.0` (MiniSat's `Clause` constructor).
+    /// activity word, initialised to `0.0` (MiniSat's `Clause` constructor); with
+    /// [`ClauseAllocator::extra_clause_field`], a problem clause gets the extra
+    /// word too, holding its abstraction.
     ///
     /// # Panics
     /// If the clause is longer than [`MAX_CLAUSE_SIZE`] or the arena would exceed `u32` words.
@@ -106,12 +121,16 @@ impl ClauseAllocator {
     fn alloc_inner(&mut self, lits: &[Lit], learnt: bool, lbd: Option<u32>) -> CRef {
         assert!(lits.len() <= MAX_CLAUSE_SIZE, "clause too long for the header");
         debug_assert!(learnt || lbd.is_none());
-        let extra = learnt as usize + lbd.is_some() as usize;
+        let abstraction = !learnt && self.extra_clause_field;
+        let extra = learnt as usize + lbd.is_some() as usize + abstraction as usize;
         let offset = u32::try_from(self.mem.len()).expect("clause arena exceeds u32 words");
         u32::try_from(self.mem.len() + 1 + lits.len() + extra).expect("clause arena exceeds u32 words");
         let mut header = (lits.len() as u32) << SIZE_SHIFT;
+        if learnt || abstraction {
+            header |= HAS_EXTRA_BIT;
+        }
         if learnt {
-            header |= LEARNT_BIT | HAS_EXTRA_BIT;
+            header |= LEARNT_BIT;
         }
         if lbd.is_some() {
             header |= LBD_BIT;
@@ -120,6 +139,8 @@ impl ClauseAllocator {
         self.mem.extend(lits.iter().map(|l| l.0));
         if learnt {
             self.mem.push(0.0f32.to_bits());
+        } else if abstraction {
+            self.mem.push(calc_abstraction(lits));
         }
         if let Some(lbd) = lbd {
             self.mem.push(lbd);
@@ -159,6 +180,64 @@ impl ClauseAllocator {
     /// Marks the clause deleted (MiniSat's `c.mark(1)`).
     pub fn set_deleted(&mut self, cr: CRef) {
         self.mem[cr.0 as usize] |= DELETED_BIT;
+    }
+
+    /// MiniSat's `c.mark() != 0`: deleted, or carrying the temporary mark.
+    #[inline]
+    pub fn marked(&self, cr: CRef) -> bool {
+        self.header(cr) & (DELETED_BIT | MARK_BITS) != 0
+    }
+
+    /// MiniSat's `c.mark() == 2`: the temporary mark is set.
+    #[inline]
+    pub fn has_mark(&self, cr: CRef) -> bool {
+        self.header(cr) & MARK_BITS != 0
+    }
+
+    /// Sets (MiniSat's `c.mark(2)`) or clears (`c.mark(0)`) the temporary mark of
+    /// a clause that is not deleted.
+    #[inline]
+    pub fn set_mark(&mut self, cr: CRef, on: bool) {
+        if on {
+            self.mem[cr.0 as usize] |= MARK_BITS;
+        } else {
+            self.mem[cr.0 as usize] &= !MARK_BITS;
+        }
+    }
+
+    /// The abstraction of a problem clause stored with
+    /// [`ClauseAllocator::extra_clause_field`] (MiniSat's `abstraction`): bit
+    /// `var % 32` set for every variable of the clause.
+    #[inline]
+    pub fn abstraction(&self, cr: CRef) -> u32 {
+        debug_assert!(self.has_extra(cr) && !self.learnt(cr));
+        self.mem[self.extra_index(cr)]
+    }
+
+    /// MiniSat's `Clause::strengthen(p)`: removes `p` from the clause, keeping
+    /// the order of the other literals, moves the extra words down one place
+    /// (`shrink`) and recomputes the abstraction. The word freed at the end is
+    /// not counted as wasted, as in MiniSat.
+    ///
+    /// # Panics
+    /// If `p` is not in the clause.
+    pub fn strengthen(&mut self, cr: CRef, p: Lit) {
+        let start = cr.0 as usize + 1;
+        let size = self.size(cr);
+        let j = self.lits(cr).iter().position(|&q| q == p).expect("strengthen: literal not in the clause");
+        let extras = self.has_extra(cr) as usize + self.has_lbd(cr) as usize;
+        self.mem.copy_within(start + j + 1..start + size + extras, start + j);
+        self.mem[cr.0 as usize] -= 1 << SIZE_SHIFT;
+        self.lost += 1;
+        if self.has_extra(cr) && !self.learnt(cr) {
+            let i = self.extra_index(cr);
+            self.mem[i] = calc_abstraction(self.lits(cr));
+        }
+    }
+
+    /// Words left behind by [`ClauseAllocator::strengthen`] (neither live nor wasted).
+    pub fn lost(&self) -> usize {
+        self.lost
     }
 
     /// `true` once garbage collection has copied this clause to a new arena.
@@ -279,6 +358,8 @@ impl ClauseAllocator {
             return;
         }
         assert!(self.size(old) >= 1, "a relocated clause needs a word for the forwarding pointer");
+        // `to.alloc` recomputes the abstraction of a problem clause (MiniSat's
+        // `calcAbstraction` in `reloc`) if `to` has `extra_clause_field`.
         let new = if self.has_lbd(old) {
             to.alloc_with_lbd(self.lits(old), self.lbd(old))
         } else {
@@ -294,6 +375,12 @@ impl ClauseAllocator {
         self.mem[old.0 as usize + 1] = new.0;
         *cr = new;
     }
+}
+
+/// MiniSat's `calcAbstraction`: bit `var % 32` for every variable of `lits`.
+#[inline]
+pub fn calc_abstraction(lits: &[Lit]) -> u32 {
+    lits.iter().fold(0, |a, l| a | 1 << (l.var().0 & 31))
 }
 
 #[cfg(test)]
@@ -394,5 +481,35 @@ mod tests {
         assert_eq!(to.lits(ra), &[l(1), l(2)]);
         assert!(!to.learnt(ra));
         assert_eq!(to.wasted(), 0);
+    }
+
+    #[test]
+    fn abstraction_word_and_strengthen() {
+        let mut ca = ClauseAllocator::new();
+        ca.extra_clause_field = true;
+        let a = ca.alloc(&[l(1), l(-2), l(33)], false);
+        let b = ca.alloc(&[l(4), l(5)], true);
+        assert_eq!(b, CRef(5), "a problem clause takes 1 + 3 + 1 words");
+        assert!(ca.has_extra(a) && !ca.learnt(a));
+        assert_eq!(ca.abstraction(a), 0b11, "variables 0, 1 and 32 map to bits 0, 1, 0");
+        ca.set_mark(a, true);
+        assert!(ca.marked(a) && !ca.deleted(a));
+        ca.set_mark(a, false);
+        assert!(!ca.marked(a));
+        ca.strengthen(a, l(1));
+        assert_eq!(ca.lits(a), &[l(-2), l(33)]);
+        assert_eq!(ca.abstraction(a), 0b11);
+        ca.strengthen(a, l(33));
+        assert_eq!(ca.lits(a), &[l(-2)]);
+        assert_eq!(ca.abstraction(a), 0b10);
+        assert_eq!(ca.lost(), 2);
+        assert_eq!(ca.lits(b), &[l(4), l(5)], "neighbour untouched");
+        ca.free(a);
+        assert_eq!(ca.wasted(), 3, "the freed size is the strengthened one, as in MiniSat");
+
+        let mut to = ClauseAllocator::new();
+        let mut ra = b;
+        ca.reloc(&mut ra, &mut to);
+        assert!(!to.has_extra(CRef(0)) || to.learnt(CRef(0)));
     }
 }

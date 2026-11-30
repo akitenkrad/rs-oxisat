@@ -47,7 +47,8 @@ println!("{} conflicts, {} decisions", s.stats().conflicts, s.stats().decisions)
 | `new_selector()`，`add_clause_with_selector(s, &[Lit])`，`release_selector(s)` | 選択変数を仮定している間だけ成り立ち，後から恒久的に無効にできる節（MiniSat には無い）．[選択変数](#選択変数) を参照 |
 | `minimize_core(&[Lit])`，`minimize_core_limited(&[Lit])` | 仮定のうち極小の UNSAT な部分集合（MiniSat には無い）．[極小コア](#極小コア) を参照 |
 | `enumerate_models(&[Lit], projection, limit)`，`models(&[Lit], projection)` | 阻止節によるモデルの列挙．射影も指定できる（MiniSat には無い）．[モデルの列挙](#モデルの列挙) を参照 |
-| `model()` | 最後に成功した `solve` または `solve_with` の割り当て．変数で添字づけされる |
+| `enable_preprocessing(SimpOptions)`，`eliminate(turn_off)`，`freeze(v)`，`thaw(v)`，`is_eliminated(v)` | 変数消去．MiniSat 2.2 の `SimpSolver` にあたる（既定では off）．[前処理](#前処理変数消去) を参照 |
+| `model()` | 最後に成功した `solve` または `solve_with` の割り当て．変数で添字づけされる（前処理を使うときは消去した変数も含む） |
 | `stats()` | `Stats`: 決定，ランダムな決定，伝播，衝突，学習節とそのリテラル，リスタート，削減，削除した学習節，ガベージコレクションの回数（`solve` の呼び出しをまたいで累積する）．`Stats::to_json()` で JSON にできる |
 | `set_progress(sink)` | 探索中の進捗報告．MiniSat の `-verb=1` の表にあたる．[進捗表示](#進捗表示) を参照 |
 | `okay()` | ソルバーが UNSAT の状態になったら `false` |
@@ -162,7 +163,7 @@ fn query(s: &mut Solver, q: Lit) -> Option<SolveResult> {
 
 `fixed_value(lit)` は，ソルバーが `lit` の変数を決定レベル 0 で割り当てていれば `Some(true)` か `Some(false)`，そうでなければ `None` を返します．`fixed_literals()` はそれらのリテラルを割り当てた順に並べたもの（トレイルのレベル 0 の部分）です．どれも節集合から導かれます．
 
-呼び出しの間，ソルバーはレベル 0 にあり，レベル 0 の割り当ては単位伝播について閉じています．`add_clause` は単位節（またはレベル 0 の値で 1 リテラルに縮んだ節）を割り当て，返る前に伝播します．未割り当てのリテラルを 2 つ以上持つ節は，その後の割り当てが無い限り単位節にならず，その割り当てもまた伝播されます．したがって，加えたばかりの単位節とその帰結はすぐに見え，伝播だけを走らせる呼び出しは要りません．この集合は増えるだけです．増えるのは，単位節を加えたときと，`solve`・`solve_with`・`solve_limited` が単位節を学習したとき（止まった呼び出しや，仮定のせいで UNSAT になった呼び出しでも）です．仮定とそこから導かれるものは確定しません．`simplify` は新しく何も確定させません．`okay()` が `false` になった後は節集合が UNSAT なので，この一覧は矛盾が見つかるまでに割り当てたものにすぎません．
+呼び出しの間，ソルバーはレベル 0 にあり，レベル 0 の割り当ては単位伝播について閉じています．`add_clause` は単位節（またはレベル 0 の値で 1 リテラルに縮んだ節）を割り当て，返る前に伝播します．未割り当てのリテラルを 2 つ以上持つ節は，その後の割り当てが無い限り単位節にならず，その割り当てもまた伝播されます．したがって，加えたばかりの単位節とその帰結はすぐに見え，伝播だけを走らせる呼び出しは要りません．この集合は増えるだけです．増えるのは，単位節を加えたときと，`solve`・`solve_with`・`solve_limited` が単位節を学習したとき（止まった呼び出しや，仮定のせいで UNSAT になった呼び出しでも）です．仮定とそこから導かれるものは確定しません．`simplify` は新しく何も確定させません．`okay()` が `false` になった後は節集合が UNSAT なので，この一覧は矛盾が見つかるまでに割り当てたものにすぎません．前処理を使うときは，消去した変数について `fixed_value` は `None` です（[前処理](#前処理変数消去) を参照）．
 
 ```rust
 use oxisat::Solver;
@@ -235,6 +236,46 @@ assert_eq!(s.enumerate_models(&[], Some(&[a, b, c]), None).len(), 6);
 assert_eq!(s.enumerate_models(&[c.pos_lit()], Some(&[a, b, c]), Some(2)).len(), 2);
 ```
 
+### 前処理（変数消去）
+
+最初の節を加える前に `enable_preprocessing(SimpOptions::default())` を呼ぶと，MiniSat 2.2 の `simp/SimpSolver.cc` の前処理（SatELite のアルゴリズム）が有効になります．節の分配による変数消去，後方包摂，自己包摂による節の強化に加え，非対称分岐（`use_asymm`）と，導かれる節を加えない検査（`use_rcheck`）も選べます．**既定では off** です．前処理を使わないソルバーは `Option` のポインタを 1 つ持つだけで，MiniSat の core のソルバーとまったく同じ探索をします．
+
+- `eliminate(turn_off)`（MiniSat の `eliminate`）: 決定レベル 0 で `simplify` を行い，続いて包摂・強化・消去を何も変わらなくなるまで繰り返します．節集合が UNSAT なら `false` です．変数は，未割り当てで，凍結されておらず，その変数の節を恒真でない融合節で置き換えても節の増加が `grow` 以下で，`clause_lim` より長い融合節ができないときに消去します．候補はコスト（2 つのリテラルの出現数の積）の小さい順に試します．`turn_off` を付けると出現リストを解放し，それ以降は前処理をしません（MiniSat の `turn_off_elim`）．消去した変数は消去したままです．
+- `solve`・`solve_with`・`solve_limited` は，探索の前に `eliminate(false)` を実行します．その呼び出しの間，仮定の変数は凍結されます（MiniSat の `solve_` の `do_simp` と `extra_frozen`）．`set_simp_on_solve(do_simp, turn_off_simp)` で，MiniSat の `solve` の 2 つの引数と同じようにこれを変えられます．
+- `freeze(v)`／`thaw(v)`（MiniSat の `setFrozen`）は，変数を消去させない／再び消去を許すものです．`is_frozen(v)`，`is_eliminated(v)` で状態を調べられます．
+- SAT のときの `model()` は消去した変数も含みます．その値は，変数と一緒に取り除いた節から求めます（MiniSat の `extendModel`）．したがってモデルは元の節集合を満たします．
+- `simp_stats()` は `SimpStats`（消去した変数，復活の回数，計算した融合節，非対称分岐で取り除いたリテラル，モデルの拡張のために取っておく節の大きさ）を返します．`SimpStats::to_json()` で JSON にできます．
+
+| `SimpOptions` のフィールド | 既定値 | MiniSat のオプション |
+|---|---|---|
+| `use_elim` | true | `-elim` |
+| `use_asymm` | false | `-asymm` |
+| `use_rcheck` | false | `-rcheck` |
+| `grow` | 0 | `-grow` |
+| `clause_lim` | 20（−1 は無制限） | `-cl-lim` |
+| `subsumption_lim` | 1000（−1 は無制限） | `-sub-lim` |
+| `simp_garbage_frac` | 0.5 | `-simp-gc-frac` |
+
+```rust
+use oxisat::{SimpOptions, SolveResult, Solver};
+
+let mut s = Solver::new();
+s.enable_preprocessing(SimpOptions::default());
+let (a, b, c) = (s.new_var(), s.new_var(), s.new_var());
+s.freeze(a); // a will be used in assumptions
+s.add_clause(&[a.pos_lit(), b.pos_lit()]);
+s.add_clause(&[b.neg_lit(), c.pos_lit()]);
+assert!(s.eliminate(false));
+assert!(s.is_eliminated(b) || s.is_eliminated(c));
+assert_eq!(s.solve_with(&[a.neg_lit()]), SolveResult::Sat);
+```
+
+**消去した変数の復活（MiniSat には無い）．** MiniSat は，消去した変数が再び使われないことを assert で前提にしています．oxisat は代わりに，CaDiCaL の `restore` と同じように，その変数を復活させます．対象は，節（`add_clause`，`add_clause_with_selector`），仮定，`models` の射影，`freeze` に消去した変数が現れたときです．消去のときに取り除いた節（両方の極性）を節集合に戻し，戻した節に含まれる消去済みの変数も再帰的に復活させ，モデルの拡張に使う節からその変数の分を除き，決定変数に戻します．復活した変数は凍結しないので，次の `eliminate` でまた消去されることがあります．ただし，仮定はその呼び出しの間，`models` の変数（とその選択変数）は列挙の間，`minimize_core` の仮定はその実行の間，`new_selector` の選択変数はずっと凍結します．射影なしの `models` はすべての変数を列挙するので，消去したすべての変数を復活させます．
+
+**証明．** 証明のシンクがあるときは，融合節と強化した節を補題として（どちらも RUP です），消去や包摂で取り除いた節を削除として書きます．消去した変数ごとに，融合節を先に，削除を後に書きます．復活は DRAT で正当化できないので，**証明のシンクがあるときに復活が必要になると panic します**（メッセージにそう書いてあります）．後で節・仮定・射影に使う変数は，消去の前に `freeze` しておいてください．
+
+**レベル 0 で確定した値．** 消去した変数について `fixed_value` は `None` です．変数を消去しても，その変数を含む学習節は（MiniSat と同じく）残るので，インクリメンタルに使っていると，そうした学習節がレベル 0 でその変数を割り当てることがあります．そのとき `fixed_literals()`（トレイルの一部）にはそのリテラルが現れます．このリテラルも節集合から導かれるものです．
+
 ### インクリメンタルな API と MiniSat との対応
 
 | oxisat | MiniSat 2.2 | |
@@ -255,6 +296,15 @@ assert_eq!(s.enumerate_models(&[c.pos_lit()], Some(&[a, b, c]), Some(2)).len(), 
 | `enumerate_models`，`models` | — | 拡張 |
 | `set_progress(sink)` | `verbosity >= 1`（stdout に出力） | 同じ行を同じ時機に出す |
 | `stats().to_json()` | — | 拡張 |
+| `enable_preprocessing(opts)` | `Solver` の代わりに `SimpSolver` を使う | oxisat では明示的に有効にする．MiniSat の `simp` のバイナリは既定で前処理をする |
+| `eliminate(turn_off)` | `eliminate(turn_off_elim)` | 同じ．中断フラグは `asynch_interrupt` と同じく処理を止める |
+| `freeze(v)`，`thaw(v)` | `setFrozen(v, true)`，`setFrozen(v, false)` | `freeze` は消去済みの変数を先に復活させる |
+| `is_eliminated(v)` | `isEliminated(v)` | |
+| `set_simp_on_solve(do_simp, turn_off_simp)` | `solve` の引数 `do_simp`，`turn_off_simp` | 後の呼び出しへの設定 |
+| 前処理ありの `solve_with(&a)` | `SimpSolver::solve(assumps)` | 仮定を呼び出しの間だけ凍結する（`extra_frozen`） |
+| 前処理ありの `model()` | `extendModel` 後の `model` | |
+| `simp_stats()` | `eliminated_vars`，`merges`，`asymm_lits` | 拡張（構造体で返す） |
+| 消去した変数の復活 | —（assert） | 拡張．証明のシンクがあると panic する |
 
 ### DIMACS ファイルから
 
@@ -368,7 +418,7 @@ s.flush_proof()?; // reports the first write error, if any
 drop(s.take_proof()); // closes the file
 ```
 
-`add_clause_with_selector` と `release_selector` で加えた節（したがってモデルの列挙の阻止節も）は，入力の CNF に含まれないので，追加として証明に書きます．これらは先頭のリテラルについて RAT です（[選択変数](#選択変数) を参照）．開始後にそれ以外の方法で加えた節は書きません．入力と同じく，検査器に渡す CNF に含める必要があります．
+`add_clause_with_selector` と `release_selector` で加えた節（したがってモデルの列挙の阻止節も）は，入力の CNF に含まれないので，追加として証明に書きます．これらは先頭のリテラルについて RAT です（[選択変数](#選択変数) を参照）．開始後にそれ以外の方法で加えた節は書きません．入力と同じく，検査器に渡す CNF に含める必要があります．前処理を使うときは，融合節と強化した節を補題として，前処理が取り除いた節を削除として書きます（[前処理](#前処理変数消去) を参照）．シンクがあるときに消去した変数を復活させようとすると panic します．
 
 シンクのメソッド（`add`，`delete`，`flush`）は探索中に失敗しません．ライタは最初の I/O エラーを保持して `flush` で返すので，I/O の問題で探索が変わることはありません．証明の有無にかかわらず，探索とその統計は同じです．`has_proof()` はシンクが設定されているかを返し，`take_proof()` はフラッシュせずにシンクを取り外します．証明をメモリに集めたいときは `ProofSink` を自分で実装します．
 

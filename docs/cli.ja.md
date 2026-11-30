@@ -44,6 +44,16 @@ Components (defaults are MiniSat 2.2's):
   -reduce-first=<int32> [1, imax] lbd: conflicts before the first reduction (default: 2000)
   -reduce-inc=<int32> [0, imax]   lbd: interval growth in conflicts (default: 300)
 
+Preprocessing (MiniSat 2.2 simp; off by default here, on by default in MiniSat simp):
+  -pre, -no-pre                variable elimination before the search (default: off)
+  -elim, -no-elim              perform variable elimination (default: on)
+  -asymm, -no-asymm            shrink clauses by asymmetric branching (default: off)
+  -rcheck, -no-rcheck          check if a clause is already implied (default: off)
+  -grow=<int32>                allow elimination to grow the clause count by this (default: 0)
+  -cl-lim=<int32> [-1, imax]   no resolvent longer than this; -1 = no limit (default: 20)
+  -sub-lim=<int32> [-1, imax]  no subsumption against longer clauses; -1 = no limit (default: 1000)
+  -simp-gc-frac=<double> (0, inf) wasted fraction that triggers GC while preprocessing (default: 0.5)
+
 Limits (not in MiniSat's main; prints s UNKNOWN when one is reached):
   -conf-budget=<int64> [0, imax] stop after about this many conflicts (default: none)
   -prop-budget=<int64> [0, imax] stop after about this many propagations (default: none)
@@ -105,6 +115,34 @@ MiniSat の `core/Main.cc` と同じく，変数はそれまでに現れた最�
 
 MiniSat の `main` には衝突数や伝播数の予算はありません．あるのは `-cpu-lim=<seconds>` と `-mem-lim` で，`-cpu-lim` は `setrlimit` でプロセスの **CPU 時間** を制限し，制限のシグナルが届くと `INDETERMINATE` を出力します．`-time-limit` は代わりに壁時計の時間（`std::time::Instant`）を測るので，プロセスが CPU を待っている時間も数えます．メモリの制限はありません．
 
+## 前処理
+
+`-pre` は変数消去，すなわち MiniSat 2.2 の `simp` の前処理を有効にします（ライブラリの `enable_preprocessing`．[library.ja.md](library.ja.md#前処理変数消去) を参照）．節を読み込んだ後に，MiniSat の `simp/Main.cc` と同じく `eliminate(true)` を 1 回実行し，それで節集合が充足不能と分かればその場で UNSAT を報告します．そうでなければ通常どおり探索します．オプションは MiniSat の `simp` のバイナリのもので，名前・既定値・範囲も同じです．
+
+| オプション | `SimpOptions` のフィールド | 意味 | 既定値 |
+|---|---|---|---|
+| `-pre` / `-no-pre` | （`enable_preprocessing`） | 前処理をするかどうか | **off** |
+| `-elim` / `-no-elim` | `use_elim` | 変数消去 | on |
+| `-asymm` / `-no-asymm` | `use_asymm` | 非対称分岐で節を短くする | off |
+| `-rcheck` / `-no-rcheck` | `use_rcheck` | 単位伝播で導かれると分かった節を加えない | off |
+| `-grow=<int32>` | `grow` | 1 回の消去で節の数がこれだけ増えるのを許す | 0 |
+| `-cl-lim=<int32> [-1, imax]` | `clause_lim` | これより長い融合節を作らない（-1 は無制限） | 20 |
+| `-sub-lim=<int32> [-1, imax]` | `subsumption_lim` | これより長い節に対しては包摂を調べない（-1 は無制限） | 1000 |
+| `-simp-gc-frac=<double> (0, inf)` | `simp_garbage_frac` | 前処理中にガベージコレクションを起こす無駄なアリーナの割合 | 0.5 |
+
+**既定値は MiniSat の `simp` のバイナリと違います**．MiniSat の `simp` は `-no-pre` を付けない限り前処理をしますが，oxisat の既定は `-no-pre` です．既定の出力と探索を MiniSat の `core` のバイナリと同じに保ち，`scripts/compare-minisat.sh` がそれと比べ続けられるようにするためです．`-pre` を付けたときの探索は，既定値の MiniSat の `simp` のバイナリと同じです．確認した SATLIB のセットでは，答え，衝突・決定・伝播の回数，消去した変数の数が一致します（[verification.ja.md](verification.ja.md#scriptscompare-minisat-simpsh-minisat-simp-との一致) を参照）．MiniSat の `-dimacs=<file>`（単純化した CNF を書き出して終わる）は実装していません．制限（`-conf-budget`，`-prop-budget`，`-time-limit`）は探索にかかり，前処理にはかかりません．
+
+`-pre` を付け，`-verb=1` 以上のときは，`c parse time` の後に 2 行，`c gcs` の後に 1 行が加わります．
+
+```text
+c |  Eliminated clauses:           0.01 Mb
+c simp time:    0.000412 s
+...
+c elim vars:    37
+```
+
+`c |  Eliminated clauses` は MiniSat の行で，モデルの拡張のために取っておく節の大きさです．変数を 1 つでも消去したときだけ出力します．`c simp time` は前処理の時間，`c elim vars` は消去した変数の数です（MiniSat の `eliminated_vars`．MiniSat の `simp` のバイナリは出力しません）．`-pre` を付けなければ，これらの行はどれも出力しません．`-pre` と同時に証明（`--proof`）を書くと，証明には前処理の融合節と削除も含まれ，drat-trim で検証できます．
+
 ## 出力の詳しさ
 
 `-verb=<n>` は出力の量を決めます．MiniSat の `-verb`（`0=silent, 1=some, 2=more`，範囲 [0, 2]）にあたります．
@@ -157,6 +195,7 @@ MiniSat は既定の verbosity 1 で表を出しますが，oxisat の既定の�
 | `conf_budget`，`prop_budget`，`time_limit` | 指定した制限．無ければ `null` |
 | `parse_time`，`solve_time` | 秒 |
 | `stats` | ライブラリの `Stats` の全フィールド．名前はフィールド名と同じ（`Stats::to_json`） |
+| `simp_time`，`simp` | `-pre` のときだけ．前処理の時間（秒）と，ライブラリの `SimpStats` の全フィールド（`SimpStats::to_json`） |
 
 ファイルは答えを出力した後に書きます．書けなかったときはその時点で報告し，終了コードは 1 です．
 
@@ -206,6 +245,7 @@ v -1 2 -3 0
 | `c learnts`，`c learnt lits`，`c max lits` | 学習節とそのリテラル |
 | `c restarts`，`c reduce dbs`，`c removed lrnt` | リスタート，データベース削減，削除した学習節の数 |
 | `c gcs` | 節アリーナのガベージコレクションの回数 |
+| `c \|  Eliminated clauses`，`c simp time`，`c elim vars` | `-pre` のときだけ．[前処理](#前処理) を参照 |
 | `s SATISFIABLE` と `v ... 0` | モデル．1 行約 80 文字で，`0` で終わる |
 | `s UNSATISFIABLE` | モデルが存在しない |
 | `s UNKNOWN` | 先に制限（`-conf-budget`，`-prop-budget`，`-time-limit`）に達した |

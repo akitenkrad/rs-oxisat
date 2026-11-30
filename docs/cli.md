@@ -46,6 +46,16 @@ Components (defaults are MiniSat 2.2's):
   -reduce-first=<int32> [1, imax] lbd: conflicts before the first reduction (default: 2000)
   -reduce-inc=<int32> [0, imax]   lbd: interval growth in conflicts (default: 300)
 
+Preprocessing (MiniSat 2.2 simp; off by default here, on by default in MiniSat simp):
+  -pre, -no-pre                variable elimination before the search (default: off)
+  -elim, -no-elim              perform variable elimination (default: on)
+  -asymm, -no-asymm            shrink clauses by asymmetric branching (default: off)
+  -rcheck, -no-rcheck          check if a clause is already implied (default: off)
+  -grow=<int32>                allow elimination to grow the clause count by this (default: 0)
+  -cl-lim=<int32> [-1, imax]   no resolvent longer than this; -1 = no limit (default: 20)
+  -sub-lim=<int32> [-1, imax]  no subsumption against longer clauses; -1 = no limit (default: 1000)
+  -simp-gc-frac=<double> (0, inf) wasted fraction that triggers GC while preprocessing (default: 0.5)
+
 Limits (not in MiniSat's main; prints s UNKNOWN when one is reached):
   -conf-budget=<int64> [0, imax] stop after about this many conflicts (default: none)
   -prop-budget=<int64> [0, imax] stop after about this many propagations (default: none)
@@ -133,6 +143,54 @@ which limits the **CPU time** of the process with `setrlimit` and prints
 wall-clock time instead (`std::time::Instant`), which also counts time the process
 spends waiting for the CPU; there is no memory limit.
 
+## Preprocessing
+
+`-pre` switches on variable elimination, MiniSat 2.2's `simp` preprocessor (the
+library's `enable_preprocessing`; see [library.md](library.md#preprocessing-variable-elimination)).
+After loading the clauses the solver runs `eliminate(true)` once, as MiniSat's
+`simp/Main.cc` does, and reports UNSAT at once if that finds the clause set
+unsatisfiable; then it searches as usual. The options are those of MiniSat's `simp`
+binary, with the same names, defaults and ranges:
+
+| option | `SimpOptions` field | meaning | default |
+|---|---|---|---|
+| `-pre` / `-no-pre` | (`enable_preprocessing`) | preprocess at all | **off** |
+| `-elim` / `-no-elim` | `use_elim` | variable elimination | on |
+| `-asymm` / `-no-asymm` | `use_asymm` | shrink clauses by asymmetric branching | off |
+| `-rcheck` / `-no-rcheck` | `use_rcheck` | drop a clause that unit propagation shows implied | off |
+| `-grow=<int32>` | `grow` | allow an elimination to grow the clause count by this | 0 |
+| `-cl-lim=<int32> [-1, imax]` | `clause_lim` | no resolvent longer than this (-1: no limit) | 20 |
+| `-sub-lim=<int32> [-1, imax]` | `subsumption_lim` | no subsumption check against longer clauses (-1: no limit) | 1000 |
+| `-simp-gc-frac=<double> (0, inf)` | `simp_garbage_frac` | wasted arena fraction that triggers GC while preprocessing | 0.5 |
+
+**The default differs from MiniSat's `simp` binary**, which preprocesses unless given
+`-no-pre`: oxisat's default is `-no-pre`, so that its default output and search stay
+those of MiniSat's `core` binary (and `scripts/compare-minisat.sh` keeps comparing with
+it). With `-pre`, the search equals that of MiniSat's `simp` binary with its defaults:
+on the SATLIB sets checked, the answer and the conflict, decision and propagation
+counts, and the number of eliminated variables, are identical (see
+[verification.md](verification.md#scriptscompare-minisat-simpsh-exactness-against-minisat-simp)).
+MiniSat's `-dimacs=<file>` (write the simplified CNF and stop) is not implemented.
+The limits (`-conf-budget`, `-prop-budget`, `-time-limit`) apply to the search, not to
+the preprocessing.
+
+With `-pre` and `-verb=1` or more, two lines follow `c parse time`, and one more follows
+`c gcs`:
+
+```text
+c |  Eliminated clauses:           0.01 Mb
+c simp time:    0.000412 s
+...
+c elim vars:    37
+```
+
+`c |  Eliminated clauses` is MiniSat's line (the size of the clauses kept to extend the
+model), printed only when some variable was eliminated; `c simp time` is the
+preprocessing time; `c elim vars` the number of eliminated variables (MiniSat's
+`eliminated_vars`, which its `simp` binary does not print). Without `-pre` none of these
+lines is printed. A proof (`--proof`) with `-pre` also contains the preprocessing's
+resolvents and deletions, and drat-trim verifies it.
+
 ## Verbosity
 
 `-verb=<n>` sets how much is printed, as MiniSat's `-verb` (`0=silent, 1=some,
@@ -199,6 +257,7 @@ For the pigeonhole formula PHP(7, 6) (wrapped here; the file has it on one line)
 | `conf_budget`, `prop_budget`, `time_limit` | the limits given, or `null` |
 | `parse_time`, `solve_time` | seconds |
 | `stats` | every field of the library's `Stats`, named as the field (`Stats::to_json`) |
+| `simp_time`, `simp` | only with `-pre`: the preprocessing time in seconds, and every field of the library's `SimpStats` (`SimpStats::to_json`) |
 
 The file is written after the answer is printed; a failure to write it is reported then,
 and the exit code is 1.
@@ -254,6 +313,7 @@ v -1 2 -3 0
 | `c learnts`, `c learnt lits`, `c max lits` | learnt clauses and their literals |
 | `c restarts`, `c reduce dbs`, `c removed lrnt` | restarts, database reductions, learnt clauses removed |
 | `c gcs` | garbage collections of the clause arena |
+| `c \|  Eliminated clauses`, `c simp time`, `c elim vars` | only with `-pre`; see [Preprocessing](#preprocessing) |
 | `s SATISFIABLE` + `v ... 0` | a model, in lines of about 80 characters, ending with `0` |
 | `s UNSATISFIABLE` | no model exists |
 | `s UNKNOWN` | a limit (`-conf-budget`, `-prop-budget`, `-time-limit`) was reached first |

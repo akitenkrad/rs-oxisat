@@ -51,7 +51,8 @@ The main methods of `Solver`:
 | `new_selector()`, `add_clause_with_selector(s, &[Lit])`, `release_selector(s)` | clauses that hold only while a selector is assumed, and can be disabled for good (not in MiniSat). See [Selectors](#selectors) |
 | `minimize_core(&[Lit])`, `minimize_core_limited(&[Lit])` | a minimal UNSAT subset of the assumptions (not in MiniSat). See [Minimal cores](#minimal-cores) |
 | `enumerate_models(&[Lit], projection, limit)`, `models(&[Lit], projection)` | the models, by blocking clauses, optionally projected (not in MiniSat). See [Model enumeration](#model-enumeration) |
-| `model()` | the assignment from the last successful `solve` or `solve_with`, indexed by variable |
+| `enable_preprocessing(SimpOptions)`, `eliminate(turn_off)`, `freeze(v)`, `thaw(v)`, `is_eliminated(v)` | variable elimination, MiniSat 2.2's `SimpSolver` (off by default). See [Preprocessing](#preprocessing-variable-elimination) |
+| `model()` | the assignment from the last successful `solve` or `solve_with`, indexed by variable (with the preprocessor, the eliminated variables included) |
 | `stats()` | `Stats`: decisions, random decisions, propagations, conflicts, learnt clauses and literals, restarts, reductions, removed learnts, garbage collections (accumulated across `solve` calls); `Stats::to_json()` writes them as JSON |
 | `set_progress(sink)` | progress reports during the search, as MiniSat's table at `-verb=1`. See [Progress reports](#progress-reports) |
 | `okay()` | `false` once the solver is in an UNSAT state |
@@ -238,7 +239,9 @@ no separate propagation call. The set only grows: by units added, and by the lea
 units of `solve`, `solve_with` and `solve_limited` (also of a stopped or
 assumption-UNSAT call). Assumptions and what they imply are never fixed, and `simplify`
 fixes nothing new. Once `okay()` is `false` the clause set is UNSAT and the list is
-only what was assigned before the contradiction was found.
+only what was assigned before the contradiction was found. With the preprocessor,
+`fixed_value` is `None` for an eliminated variable (see
+[Preprocessing](#preprocessing-variable-elimination)).
 
 ```rust
 use oxisat::Solver;
@@ -346,6 +349,84 @@ assert_eq!(s.enumerate_models(&[], Some(&[a, b, c]), None).len(), 6);
 assert_eq!(s.enumerate_models(&[c.pos_lit()], Some(&[a, b, c]), Some(2)).len(), 2);
 ```
 
+### Preprocessing (variable elimination)
+
+`enable_preprocessing(SimpOptions::default())`, called before the first clause is added,
+switches on the preprocessor of MiniSat 2.2's `simp/SimpSolver.cc` (the SatELite
+algorithm): variable elimination by clause distribution, backward subsumption,
+self-subsuming resolution, and optionally asymmetric branching (`use_asymm`) and the
+implied-clause check (`use_rcheck`). It is **off by default**: a solver without it
+carries one `Option` pointer and searches exactly as MiniSat's core solver.
+
+- `eliminate(turn_off)` (MiniSat's `eliminate`): at decision level 0, `simplify`, then
+  subsumption, strengthening and elimination until nothing changes; `false` if the
+  clause set is UNSAT. A variable is eliminated when it is unassigned, not frozen, and
+  replacing its clauses by their non-tautological resolvents adds at most `grow` clauses
+  with none longer than `clause_lim`; the candidates are tried cheapest first (the
+  product of the occurrence counts of the two literals). With `turn_off` the occurrence
+  lists are freed for good (MiniSat's `turn_off_elim`); the eliminated variables stay
+  eliminated.
+- `solve`, `solve_with` and `solve_limited` run `eliminate(false)` before searching, with
+  the variables of the assumptions frozen for that call (MiniSat's `solve_` with
+  `do_simp` and `extra_frozen`). `set_simp_on_solve(do_simp, turn_off_simp)` changes
+  that, as MiniSat's two `solve` arguments.
+- `freeze(v)` / `thaw(v)` (MiniSat's `setFrozen`) keep a variable from being eliminated,
+  or allow it again; `is_frozen(v)`, `is_eliminated(v)` report the state.
+- `model()` after SAT covers the eliminated variables: their values come from the
+  clauses removed with them (MiniSat's `extendModel`), so the model satisfies the
+  original clauses.
+- `simp_stats()` returns `SimpStats` (eliminated variables, revivals, resolvents
+  computed, literals removed by asymmetric branching, the size of the clauses kept for
+  model extension); `SimpStats::to_json()` writes it as JSON.
+
+| `SimpOptions` field | default | MiniSat option |
+|---|---|---|
+| `use_elim` | true | `-elim` |
+| `use_asymm` | false | `-asymm` |
+| `use_rcheck` | false | `-rcheck` |
+| `grow` | 0 | `-grow` |
+| `clause_lim` | 20 (−1 = no limit) | `-cl-lim` |
+| `subsumption_lim` | 1000 (−1 = no limit) | `-sub-lim` |
+| `simp_garbage_frac` | 0.5 | `-simp-gc-frac` |
+
+```rust
+use oxisat::{SimpOptions, SolveResult, Solver};
+
+let mut s = Solver::new();
+s.enable_preprocessing(SimpOptions::default());
+let (a, b, c) = (s.new_var(), s.new_var(), s.new_var());
+s.freeze(a); // a will be used in assumptions
+s.add_clause(&[a.pos_lit(), b.pos_lit()]);
+s.add_clause(&[b.neg_lit(), c.pos_lit()]);
+assert!(s.eliminate(false));
+assert!(s.is_eliminated(b) || s.is_eliminated(c));
+assert_eq!(s.solve_with(&[a.neg_lit()]), SolveResult::Sat);
+```
+
+**Reviving eliminated variables (not in MiniSat).** MiniSat asserts that an eliminated
+variable is never used again. oxisat brings it back instead, as CaDiCaL's `restore`
+does, when it appears in a clause (`add_clause`, `add_clause_with_selector`), in an
+assumption, in a projection of `models`, or in `freeze`: the clauses removed when it was
+eliminated (both polarities) are added back, every eliminated variable they contain is
+revived in turn, its group leaves the model-extension clauses, and it becomes a decision
+variable again. A revived variable is not frozen, so a later `eliminate` may remove it
+again; assumptions are frozen for their call, the variables of `models` (and its
+selector) while the enumeration lasts, the assumptions of `minimize_core` during it,
+and selectors from `new_selector` for good. A `models` call without a projection
+enumerates every variable, so it revives every eliminated one.
+
+**Proofs.** With a proof sink, every resolvent and every strengthened clause is written
+as a lemma (it is RUP), and every clause removed by elimination or subsumption as a
+deletion; for an eliminated variable the resolvents come first, then the deletions. A
+revival cannot be justified in DRAT, so **reviving panics when a proof sink is set**
+(the message says so): freeze every variable that will appear in later clauses,
+assumptions or projections before eliminating.
+
+**Values fixed at level 0.** `fixed_value` is `None` for an eliminated variable. Learnt
+clauses that contain a variable are kept when it is eliminated (as in MiniSat), so in an
+incremental run such a clause can still assign it at level 0; `fixed_literals()` (a
+slice of the trail) then lists that literal, which is implied by the clause set.
+
 ### MiniSat correspondence of the incremental API
 
 | oxisat | MiniSat 2.2 | |
@@ -366,6 +447,15 @@ assert_eq!(s.enumerate_models(&[c.pos_lit()], Some(&[a, b, c]), Some(2)).len(), 
 | `enumerate_models`, `models` | — | extension |
 | `set_progress(sink)` | `verbosity >= 1` (prints to stdout) | same rows at the same points |
 | `stats().to_json()` | — | extension |
+| `enable_preprocessing(opts)` | `SimpSolver` instead of `Solver` | opt-in here; MiniSat's `simp` binary preprocesses by default |
+| `eliminate(turn_off)` | `eliminate(turn_off_elim)` | same; the interrupt flag stops it as `asynch_interrupt` does |
+| `freeze(v)`, `thaw(v)` | `setFrozen(v, true)`, `setFrozen(v, false)` | `freeze` revives an eliminated variable first |
+| `is_eliminated(v)` | `isEliminated(v)` | |
+| `set_simp_on_solve(do_simp, turn_off_simp)` | the `do_simp`, `turn_off_simp` arguments of `solve` | a setting for later calls |
+| `solve_with(&a)` with the preprocessor | `SimpSolver::solve(assumps)` | assumptions frozen for the call (`extra_frozen`) |
+| `model()` with the preprocessor | `model` after `extendModel` | |
+| `simp_stats()` | `eliminated_vars`, `merges`, `asymm_lits` | extension (as a struct) |
+| revival of eliminated variables | — (asserts) | extension; panics under a proof sink |
 
 ### From a DIMACS file
 
@@ -492,7 +582,10 @@ Clauses added with `add_clause_with_selector` and `release_selector` (and so the
 blocking clauses of a model enumeration) are written to the proof as additions, since
 the input CNF does not contain them; they are RAT on their first literal (see
 [Selectors](#selectors)). Other clauses added after the start are not written: like the
-input, they must be in the CNF given to the checker.
+input, they must be in the CNF given to the checker. With the preprocessor, resolvents
+and strengthened clauses are written as lemmas and the clauses it removes as deletions
+(see [Preprocessing](#preprocessing-variable-elimination)); reviving an eliminated
+variable panics while a sink is set.
 
 The sink methods (`add`, `delete`, `flush`) cannot fail during the search: a writer
 keeps its first I/O error and returns it from `flush`, so an I/O problem never changes
