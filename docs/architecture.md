@@ -20,7 +20,7 @@ references), the data layout differs but the order of operations is kept.
 | `branch` | `BranchHeuristic`, `Vsids`, `Vmtf` | VSIDS parts of `core/Solver.cc` |
 | `restart` | `RestartPolicy`, `Luby`, `Glucose` | restart loop of `Solver::solve_` |
 | `reduction` | `ReductionPolicy`, `ActivityReduction`, `LbdReduction` | `reduceDB` and clause activity |
-| `proof` | `ProofSink`, `DratWriter`, `DratFormat` | (MiniSat's DRUP patch) |
+| `proof` | `ProofSink`, `DratWriter`, `DratFormat`; `LratSink`, `LratWriter`, `LratFormat` (the LRAT bookkeeping of the solver is in `solver/lrat.rs`) | (MiniSat's DRUP patch); LRAT is not in MiniSat |
 | `progress` | `ProgressSink`, `ProgressTable`, `Progress` | the `verbosity >= 1` table of `Solver::solve_` / `search` |
 | `check` | `check_model` | |
 | `reference` | naive DPLL, kept as a test oracle | |
@@ -36,7 +36,9 @@ variables is picked, and the sort decides which half of the learnt clauses
 Every clause lives in one flat `Vec<u32>` arena and is referred to by a `CRef`, the
 offset of its header word. There is no per-clause allocation and no `Rc`/`RefCell`.
 A clause is a header word, its literals, and for learnt clauses one extra word holding
-the activity as an `f32` bit pattern.
+the activity as an `f32` bit pattern. While an LRAT proof is written, every clause is
+also preceded by two words holding its LRAT clause ID; they are left out of the arena's
+word counts, so garbage collection happens at the same points as without them.
 
 ```text
  31                               6   5   4   3   2   1   0

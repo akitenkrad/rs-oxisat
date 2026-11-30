@@ -406,8 +406,8 @@ fn subsumes(c: &[Lit], c_abs: u32, d: &[Lit], d_abs: u32) -> Subsumes {
 }
 
 /// The panic message of a revival under a proof sink.
-const REVIVE_WITH_PROOF: &str = "an eliminated variable is used again while a proof sink is set: \
-     reviving it cannot be justified in the DRAT proof; freeze the variables you will use (Solver::freeze) before eliminating";
+const REVIVE_WITH_PROOF: &str = "an eliminated variable is used again while a proof sink (DRAT or LRAT) is set: \
+     reviving it cannot be justified in the proof; freeze the variables you will use (Solver::freeze) before eliminating";
 
 impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     // -----------------------------------------------------------------
@@ -535,7 +535,7 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// MiniSat's `asynch_interrupt` does; the clause set is then consistent but
     /// less simplified. Without the preprocessor this is [`Solver::simplify`].
     ///
-    /// With a proof sink, resolvents and strengthened clauses are written as
+    /// With a proof sink (DRAT or LRAT), resolvents and strengthened clauses are written as
     /// lemmas and the removed clauses as deletions (resolvents first).
     ///
     /// # Panics
@@ -606,8 +606,8 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// revived variable is not frozen (the next elimination may remove it
     /// again), except that assumptions are frozen for their call, and
     /// projected and selector variables while they are in use. Reviving panics
-    /// if a proof sink is set, since the restored clauses cannot be justified
-    /// in DRAT: freeze the variables first.
+    /// if a proof sink (DRAT or LRAT) is set, since the restored clauses cannot
+    /// be justified in the proof: freeze the variables first.
     pub fn is_eliminated(&self, v: Var) -> bool {
         self.simp.as_ref().is_some_and(|s| s.eliminated[v.index()])
     }
@@ -692,7 +692,7 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// `elimclauses`, they become decision variables, and their removed clauses
     /// are added again. Not in MiniSat.
     fn revive(&mut self, roots: &[Var]) {
-        assert!(self.proof.0.is_none(), "{REVIVE_WITH_PROOF}");
+        assert!(self.proof.0.is_none() && self.lrat.0.is_none(), "{REVIVE_WITH_PROOF}");
         // The closure.
         let mut set: Vec<Var> = Vec::new();
         let mut in_set = vec![false; self.num_vars()];
@@ -749,7 +749,7 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
                 if !self.ok {
                     break;
                 }
-                self.simp_add_clause(c, false);
+                self.simp_add_clause(c, false, &[0]);
             }
         }
         if self.simp_ref().use_simplification {
@@ -760,8 +760,8 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
         }
     }
 
-    /// MiniSat's `SimpSolver::addClause_`. `derived` as in `add_clause_core`.
-    pub(super) fn simp_add_clause(&mut self, lits: &[Lit], derived: bool) -> bool {
+    /// MiniSat's `SimpSolver::addClause_`. `derived` and `hints` as in `add_clause_core`.
+    pub(super) fn simp_add_clause(&mut self, lits: &[Lit], derived: bool, hints: &[u64]) -> bool {
         if self.simp_ref().opts.use_rcheck && self.implied(lits) {
             return true;
         }
@@ -769,7 +769,7 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
             return false;
         }
         let nclauses = self.clauses.len();
-        if !self.add_clause_core(lits, derived) {
+        if !self.add_clause_core(lits, derived, hints) {
             return false;
         }
         let Solver { simp, ca, clauses, .. } = self;
@@ -836,19 +836,31 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     }
 
     /// MiniSat's `strengthenClause`: removes `l` from the problem clause `cr`.
-    fn strengthen_clause(&mut self, cr: CRef, l: Lit) -> bool {
+    ///
+    /// `hints` (LRAT only): the IDs that show the strengthened clause by unit
+    /// propagation. It gets a new ID, and the old one is deleted.
+    fn strengthen_clause(&mut self, cr: CRef, l: Lit, hints: &[u64]) -> bool {
         debug_assert_eq!(self.decision_level(), 0);
         self.simp_mut().subsumption_queue.push_back(cr);
         if let Some(p) = self.proof.0.as_mut() {
             let short: Vec<Lit> = self.ca.lits(cr).iter().copied().filter(|&q| q != l).collect();
             p.add(&short);
         }
+        let lrat_id = if self.lrat.0.is_some() {
+            let short: Vec<Lit> = self.ca.lits(cr).iter().copied().filter(|&q| q != l).collect();
+            self.lrat_add_lemma(&short, hints)
+        } else {
+            0
+        };
         if self.ca.size(cr) == 2 {
             self.simp_remove_clause(cr, true);
             self.ca.strengthen(cr, l);
         } else {
             if let Some(p) = self.proof.0.as_mut() {
                 p.delete(self.ca.lits(cr));
+            } else if lrat_id != 0 {
+                self.lrat_delete(self.ca.id(cr));
+                self.ca.set_id(cr, lrat_id);
             }
             self.detach_clause_strict(cr);
             self.ca.strengthen(cr, l);
@@ -863,6 +875,17 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
         }
         if self.ca.size(cr) == 1 {
             let u = self.ca.lits(cr)[0];
+            if lrat_id != 0 {
+                match self.value(u) {
+                    LBool::Undef => self.lrat_set_unit(u.var(), lrat_id),
+                    // The unit contradicts a level-0 literal: the empty clause.
+                    LBool::False => {
+                        let unit = self.lrat_unit(u.var());
+                        self.lrat_add_lemma(&[], &[unit, lrat_id]);
+                    }
+                    LBool::True => {}
+                }
+            }
             self.enqueue(u) && self.propagate().is_none()
         } else {
             true
@@ -1005,7 +1028,14 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
                     match subsumes(&c, c_abs, self.ca.lits(d), self.ca.abstraction(d)) {
                         Subsumes::Yes => self.simp_remove_clause(d, true),
                         Subsumes::Strengthen(l) => {
-                            if !self.strengthen_clause(d, !l) {
+                            // LRAT: `c` makes `l` true, then `d` without `¬l` conflicts.
+                            let hints = if self.lrat.0.is_some() {
+                                let c_id = if cr == TMPUNIT { self.lrat_unit(c[0].var()) } else { self.ca.id(cr) };
+                                vec![c_id, self.ca.id(d)]
+                            } else {
+                                Vec::new()
+                            };
+                            if !self.strengthen_clause(d, !l, &hints) {
                                 return false;
                             }
                             // Did the candidate leave the list? Then check index j again.
@@ -1038,10 +1068,19 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
                 l = Some(q);
             }
         }
-        if self.propagate().is_some() {
+        if let Some(confl) = self.propagate() {
+            // LRAT: the propagation chain from the literals of the strengthened
+            // clause that are false now (the assumed ones, those false at level
+            // 0, and `v`'s if propagation made it false).
+            let hints = if self.lrat.0.is_some() {
+                let assumed: Vec<Lit> = lits.iter().copied().filter(|&q| Some(q) != l && self.value(q) == LBool::False).collect();
+                self.lrat_hints_for(confl, &assumed)
+            } else {
+                Vec::new()
+            };
             self.cancel_until(0);
             self.simp_mut().stats.asymm_lits += 1;
-            if !self.strengthen_clause(cr, l.expect("the clause contains v")) {
+            if !self.strengthen_clause(cr, l.expect("the clause contains v"), &hints) {
                 return false;
             }
         } else {
@@ -1146,6 +1185,12 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
             simp.saved[v.index()] = cls.iter().map(|&cr| ca.lits(cr).to_vec()).collect();
         }
         let has_proof = self.proof.0.is_some();
+        // LRAT: the IDs of the removed clauses (deleted after the resolvents too).
+        let ids: Vec<u64> = if self.lrat.0.is_some() {
+            cls.iter().map(|&cr| self.ca.id(cr)).collect()
+        } else {
+            Vec::new()
+        };
         for &cr in &cls {
             // The proof deletions come after the resolvents.
             self.simp_remove_clause(cr, false);
@@ -1158,7 +1203,9 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
             for &n in &neg {
                 merges += 1;
                 let ok = merge_into(self.ca.lits(p), self.ca.lits(n), v, &mut resolvent);
-                if ok && !self.simp_add_clause(&resolvent, true) {
+                // LRAT: the positive clause makes `v` true, the negative one conflicts.
+                let hints = if ids.is_empty() { [0, 0] } else { [self.ca.id(p), self.ca.id(n)] };
+                if ok && !self.simp_add_clause(&resolvent, true, &hints) {
                     self.simp_mut().stats.merges += merges;
                     return false;
                 }
@@ -1171,6 +1218,9 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
                     p.delete(self.ca.lits(cr));
                 }
             }
+        }
+        for &id in &ids {
+            self.lrat_delete(id);
         }
 
         // Free the occurrence list of this variable.

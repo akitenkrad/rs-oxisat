@@ -32,6 +32,16 @@
 //!   literal word then holds the forwarding [`CRef`] into the new arena.
 //! - bits 6–31: number of literals.
 //!
+//! # Clause IDs (LRAT)
+//!
+//! With [`ClauseAllocator::clause_ids`] set (only while the solver writes an
+//! LRAT proof), every clause is preceded by two words holding its LRAT clause ID
+//! (a `u64`, low word first), so the [`CRef`] still points at the header and
+//! nothing else in the layout moves. Without it no clause has them. The ID
+//! words are left out of the word counts ([`ClauseAllocator::words`],
+//! [`ClauseAllocator::wasted`], [`ClauseAllocator::len_words`]), so that garbage
+//! collection happens at the same points with and without IDs.
+//!
 //! # Freeing and garbage collection
 //!
 //! [`ClauseAllocator::free`] does not reclaim anything; as MiniSat's
@@ -80,6 +90,11 @@ pub struct ClauseAllocator {
     /// MiniSat's `extra_clause_field`: problem clauses get an extra word holding
     /// their abstraction (set while the preprocessor is on).
     pub extra_clause_field: bool,
+    /// Every clause carries its LRAT clause ID in two words before its header
+    /// (set while the solver writes an LRAT proof; see the module documentation).
+    pub clause_ids: bool,
+    /// The ID words in `mem` (left out of [`ClauseAllocator::len_words`]).
+    id_words: usize,
 }
 
 impl ClauseAllocator {
@@ -94,6 +109,8 @@ impl ClauseAllocator {
             wasted: 0,
             lost: 0,
             extra_clause_field: false,
+            clause_ids: false,
+            id_words: 0,
         }
     }
 
@@ -123,6 +140,10 @@ impl ClauseAllocator {
         debug_assert!(learnt || lbd.is_none());
         let abstraction = !learnt && self.extra_clause_field;
         let extra = learnt as usize + lbd.is_some() as usize + abstraction as usize;
+        if self.clause_ids {
+            self.mem.extend_from_slice(&[0, 0]);
+            self.id_words += 2;
+        }
         let offset = u32::try_from(self.mem.len()).expect("clause arena exceeds u32 words");
         u32::try_from(self.mem.len() + 1 + lits.len() + extra).expect("clause arena exceeds u32 words");
         let mut header = (lits.len() as u32) << SIZE_SHIFT;
@@ -251,10 +272,29 @@ impl ClauseAllocator {
         CRef(self.mem[cr.0 as usize + 1])
     }
 
-    /// Number of words the clause occupies (MiniSat's `clauseWord32Size`).
+    /// Number of words the clause occupies (MiniSat's `clauseWord32Size`; the ID
+    /// words of [`ClauseAllocator::clause_ids`] are not counted).
     #[inline]
     pub fn words(&self, cr: CRef) -> usize {
         1 + self.size(cr) + self.has_extra(cr) as usize + self.has_lbd(cr) as usize
+    }
+
+    /// The LRAT clause ID of a clause stored with [`ClauseAllocator::clause_ids`]
+    /// (0 until [`ClauseAllocator::set_id`] is called).
+    #[inline]
+    pub fn id(&self, cr: CRef) -> u64 {
+        debug_assert!(self.clause_ids, "clause IDs are off");
+        let i = cr.0 as usize;
+        self.mem[i - 2] as u64 | (self.mem[i - 1] as u64) << 32
+    }
+
+    /// Sets the LRAT clause ID of a clause stored with [`ClauseAllocator::clause_ids`].
+    #[inline]
+    pub fn set_id(&mut self, cr: CRef, id: u64) {
+        debug_assert!(self.clause_ids, "clause IDs are off");
+        let i = cr.0 as usize;
+        self.mem[i - 2] = id as u32;
+        self.mem[i - 1] = (id >> 32) as u32;
     }
 
     #[inline]
@@ -340,9 +380,10 @@ impl ClauseAllocator {
         self.wasted
     }
 
-    /// Arena size in `u32` words (headers, literals and extra words; freed clauses included).
+    /// Arena size in `u32` words (headers, literals and extra words; freed clauses
+    /// included; the ID words of [`ClauseAllocator::clause_ids`] are not counted).
     pub fn len_words(&self) -> usize {
-        self.mem.len()
+        self.mem.len() - self.id_words
     }
 
     /// MiniSat's `ClauseAllocator::reloc`: copies the clause `*cr` into `to` the
@@ -369,6 +410,9 @@ impl ClauseAllocator {
         to.mem[new.0 as usize] |= self.header(old) & (DELETED_BIT | MARK_BITS);
         if self.learnt(old) {
             to.set_activity(new, self.activity(old));
+        }
+        if self.clause_ids && to.clause_ids {
+            to.set_id(new, self.id(old));
         }
         // Leave the forwarding pointer.
         self.mem[old.0 as usize] |= RELOCED_BIT;
@@ -481,6 +525,36 @@ mod tests {
         assert_eq!(to.lits(ra), &[l(1), l(2)]);
         assert!(!to.learnt(ra));
         assert_eq!(to.wasted(), 0);
+    }
+
+    #[test]
+    fn clause_ids_precede_the_header() {
+        let mut ca = ClauseAllocator::new();
+        ca.clause_ids = true;
+        let a = ca.alloc(&[l(1), l(-2), l(3)], false);
+        let b = ca.alloc_with_lbd(&[l(-4), l(5)], 2);
+        assert_eq!(a, CRef(2), "two ID words come first");
+        assert_eq!(b, CRef(2 + 4 + 2));
+        assert_eq!(ca.words(a), 4, "the ID words are not counted");
+        assert_eq!(ca.words(b), 1 + 2 + 2);
+        assert_eq!(ca.len_words(), 4 + 5);
+        ca.set_id(a, 7);
+        ca.set_id(b, (5u64 << 32) | 9);
+        assert_eq!((ca.id(a), ca.id(b)), (7, (5u64 << 32) | 9));
+        assert_eq!(ca.lits(a), &[l(1), l(-2), l(3)]);
+        assert_eq!((ca.lits(b), ca.lbd(b)), (&[l(-4), l(5)][..], 2));
+        ca.strengthen(a, l(-2));
+        assert_eq!((ca.lits(a), ca.id(a)), (&[l(1), l(3)][..], 7), "strengthening keeps the ID");
+
+        let mut to = ClauseAllocator::new();
+        to.clause_ids = true;
+        let (mut rb, mut ra) = (b, a);
+        ca.reloc(&mut rb, &mut to);
+        ca.reloc(&mut ra, &mut to);
+        assert_eq!((rb, to.id(rb), to.lbd(rb)), (CRef(2), (5u64 << 32) | 9, 2));
+        assert_eq!((to.id(ra), to.lits(ra)), (7, &[l(1), l(3)][..]));
+        ca.free(a);
+        assert_eq!(ca.wasted(), 3, "the freed size is the strengthened one, without the ID words");
     }
 
     #[test]

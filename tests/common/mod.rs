@@ -1,6 +1,7 @@
 //! Shared test helpers: a deterministic PRNG and a random 3-SAT generator.
 #![allow(dead_code)]
 
+pub mod lrat;
 pub mod rup;
 
 use oxisat::{Cnf, Lit, Solver, SolverOptions, Var, check_model};

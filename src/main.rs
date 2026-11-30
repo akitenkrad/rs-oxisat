@@ -37,6 +37,11 @@
 //! options; they may appear anywhere on the command line. The proof is also
 //! written (and closed) when the answer is SAT.
 //!
+//! An LRAT proof is written instead with `--lrat <path>` (or `--lrat=<path>`)
+//! and `--lrat-format text|binary` (default `text`). Its input clause IDs are
+//! the positions of the clauses in the DIMACS file (1, 2, …), so the proof is
+//! checked against the file as it is. `--proof` and `--lrat` cannot be combined.
+//!
 //! Exit codes: 10 = SAT, 20 = UNSAT, 0 = UNKNOWN (a budget was used up), 1 =
 //! error (including a failure to write the proof, which is reported after the
 //! answer).
@@ -48,8 +53,8 @@ use std::time::{Duration, Instant};
 
 use oxisat::dimacs::{self, Cnf};
 use oxisat::{
-    ActivityReduction, BranchHeuristic, DratFormat, DratWriter, Glucose, LBool, LbdReduction, Luby, ProgressTable, ReductionPolicy, RestartPolicy,
-    SimpOptions, SolveResult, Solver, SolverOptions, Vmtf, Vsids, check_model,
+    ActivityReduction, BranchHeuristic, DratFormat, DratWriter, Glucose, LBool, LbdReduction, LratFormat, LratWriter, Luby, ProgressTable,
+    ReductionPolicy, RestartPolicy, SimpOptions, SolveResult, Solver, SolverOptions, Vmtf, Vsids, check_model,
 };
 
 const LINE_WIDTH: usize = 80;
@@ -62,6 +67,8 @@ Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 0 = UNKNOWN (a limit was reache
 Proof output:
   --proof <path>, --proof=<path>  write a DRAT proof to <path>
   --proof-format text|binary      DRAT format (default: text)
+  --lrat <path>, --lrat=<path>    write an LRAT proof to <path> (not with --proof)
+  --lrat-format text|binary       LRAT format (default: text)
 
 Options (MiniSat 2.2 core syntax and defaults):
   -rnd-init, -no-rnd-init      randomise the initial activity (default: off)
@@ -189,17 +196,19 @@ struct Pre {
     opts: SimpOptions,
 }
 
-/// The proof options: the path and the format.
+/// The proof options: the paths and the formats (DRAT and LRAT).
 #[derive(Debug, Default, PartialEq)]
 struct ProofOptions {
     path: Option<String>,
     format: DratFormat,
+    lrat_path: Option<String>,
+    lrat_format: LratFormat,
 }
 
 /// Takes the double-dash proof options out of `args`; returns them and the rest.
 fn parse_proof_options(args: &[String]) -> Result<(ProofOptions, Vec<String>), String> {
     let mut p = ProofOptions::default();
-    let mut format_given = false;
+    let (mut format_given, mut lrat_format_given) = (false, false);
     let mut rest = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -207,7 +216,7 @@ fn parse_proof_options(args: &[String]) -> Result<(ProofOptions, Vec<String>), S
             Some((n, v)) => (n, Some(v.to_string())),
             None => (a.as_str(), None),
         };
-        if name != "--proof" && name != "--proof-format" {
+        if !matches!(name, "--proof" | "--proof-format" | "--lrat" | "--lrat-format") {
             rest.push(a.clone());
             continue;
         }
@@ -215,24 +224,51 @@ fn parse_proof_options(args: &[String]) -> Result<(ProofOptions, Vec<String>), S
             Some(v) => v,
             None => it.next().cloned().ok_or_else(|| format!("option {name} needs a value"))?,
         };
-        if name == "--proof" {
-            if value.is_empty() {
-                return Err("option --proof needs a path".to_string());
+        match name {
+            "--proof" | "--lrat" => {
+                if value.is_empty() {
+                    return Err(format!("option {name} needs a path"));
+                }
+                if name == "--proof" {
+                    p.path = Some(value);
+                } else {
+                    p.lrat_path = Some(value);
+                }
             }
-            p.path = Some(value);
-        } else {
-            p.format = match value.as_str() {
-                "text" => DratFormat::Text,
-                "binary" => DratFormat::Binary,
-                _ => return Err(format!("invalid proof format '{value}' (expected text or binary)")),
-            };
-            format_given = true;
+            "--proof-format" => {
+                p.format = match value.as_str() {
+                    "text" => DratFormat::Text,
+                    "binary" => DratFormat::Binary,
+                    _ => return Err(format!("invalid proof format '{value}' (expected text or binary)")),
+                };
+                format_given = true;
+            }
+            _ => {
+                p.lrat_format = match value.as_str() {
+                    "text" => LratFormat::Text,
+                    "binary" => LratFormat::Binary,
+                    _ => return Err(format!("invalid LRAT format '{value}' (expected text or binary)")),
+                };
+                lrat_format_given = true;
+            }
         }
     }
     if format_given && p.path.is_none() {
         return Err("--proof-format needs --proof".to_string());
     }
+    if lrat_format_given && p.lrat_path.is_none() {
+        return Err("--lrat-format needs --lrat".to_string());
+    }
+    if p.path.is_some() && p.lrat_path.is_some() {
+        return Err("--proof and --lrat cannot be combined (one proof per run)".to_string());
+    }
     Ok((p, rest))
+}
+
+/// The proof file of a run, if any.
+enum ProofOut {
+    Drat(DratWriter<File>),
+    Lrat(LratWriter<File>),
 }
 
 /// Parses MiniSat-style options; returns the options and the remaining arguments.
@@ -397,15 +433,16 @@ fn main() -> ExitCode {
     };
     let parse_time = parse_start.elapsed();
 
-    let proof = match &proof_opts.path {
-        Some(path) => match File::create(path) {
-            Ok(f) => Some(DratWriter::new(f, proof_opts.format)),
+    let proof = match (&proof_opts.path, &proof_opts.lrat_path) {
+        (Some(path), _) | (None, Some(path)) => match File::create(path) {
+            Ok(f) if proof_opts.path.is_some() => Some(ProofOut::Drat(DratWriter::new(f, proof_opts.format))),
+            Ok(f) => Some(ProofOut::Lrat(LratWriter::new(f, proof_opts.lrat_format))),
             Err(e) => {
                 eprintln!("error: cannot create proof file {path}: {e}");
                 return ExitCode::from(1);
             }
         },
-        None => None,
+        (None, None) => None,
     };
 
     let stdout = io::stdout();
@@ -451,7 +488,7 @@ struct Input<'a> {
 }
 
 /// Picks the monomorphised solver for the component choice.
-fn run(input: Input<'_>, proof: Option<DratWriter<File>>, out: &mut impl Write) -> io::Result<u8> {
+fn run(input: Input<'_>, proof: Option<ProofOut>, out: &mut impl Write) -> io::Result<u8> {
     let c = input.comp;
     match (c.branch, c.restart, c.reduce) {
         (Branch::Vsids, Restart::Luby, Reduce::Activity) => run_with::<Vsids, Luby, ActivityReduction>(input, proof, out),
@@ -467,7 +504,7 @@ fn run(input: Input<'_>, proof: Option<DratWriter<File>>, out: &mut impl Write) 
 
 fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
     input: Input<'_>,
-    proof: Option<DratWriter<File>>,
+    proof: Option<ProofOut>,
     out: &mut impl Write,
 ) -> io::Result<u8> {
     let Input {
@@ -499,8 +536,11 @@ fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
     if pre.on {
         solver.enable_preprocessing(pre.opts);
     }
-    if let Some(p) = proof {
-        solver.set_proof(Box::new(p));
+    match proof {
+        Some(ProofOut::Drat(p)) => solver.set_proof(Box::new(p)),
+        // The input clause IDs are the clauses' positions in the file.
+        Some(ProofOut::Lrat(p)) => solver.set_lrat(Box::new(p), cnf.clauses.len() as u64),
+        None => {}
     }
     if report.verb >= 2 {
         // MiniSat prints the table with `printf`, to stdout; here each line is a
@@ -563,8 +603,9 @@ fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
     let solve_secs = solve_start.elapsed().as_secs_f64();
     // Flush and close the proof before reporting; a write error is reported
     // after the answer (exit code 1).
-    let proof_result = solver.flush_proof();
+    let proof_result = solver.flush_proof().and(solver.flush_lrat());
     drop(solver.take_proof());
+    drop(solver.take_lrat());
     drop(solver.take_progress());
 
     let stats = solver.stats();

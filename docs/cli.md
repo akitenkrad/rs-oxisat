@@ -23,6 +23,8 @@ Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 0 = UNKNOWN (a limit was reache
 Proof output:
   --proof <path>, --proof=<path>  write a DRAT proof to <path>
   --proof-format text|binary      DRAT format (default: text)
+  --lrat <path>, --lrat=<path>    write an LRAT proof to <path> (not with --proof)
+  --lrat-format text|binary       LRAT format (default: text)
 
 Options (MiniSat 2.2 core syntax and defaults):
   -rnd-init, -no-rnd-init      randomise the initial activity (default: off)
@@ -276,6 +278,26 @@ target/release/oxisat --proof out.drat file.cnf
 drat-trim file.cnf out.drat
 ```
 
+`--lrat <path>` (or `--lrat=<path>`) writes an LRAT proof instead, in the format given
+by `--lrat-format text|binary` (default `text`); see
+[library.md](library.md#lrat-proofs) for what it contains. The input clauses take the
+IDs 1, 2, … in the order of the file (every clause counts, including those the solver
+drops as tautologies or satisfied), and the derived clauses the IDs after the file's
+clause count, so the proof is checked against the file as it is. `--lrat-format` without
+`--lrat` is an error, and so is `--lrat` together with `--proof` (exit code 1): one run
+writes one proof. As with DRAT, the proof is also written when the answer is SAT, it
+does not change the search or its statistics, and it works with `-pre`. The text format
+can be checked with `lrat-check` from the drat-trim repository:
+
+```bash
+target/release/oxisat --lrat out.lrat file.cnf
+lrat-check file.cnf out.lrat    # prints "c VERIFIED"
+```
+
+`lrat-check` reads the text format only; a binary proof can be decoded to text first
+(`scripts/check-lrat.sh` does this). Note that `lrat-check` accepts an empty clause
+whose hints end without a conflict (see [verification.md](verification.md#scriptscheck-lratsh-lrat-proofs)).
+
 ## Output
 
 Statistics are printed as `c` lines, then the answer (with the default `-verb=1`). For example:
@@ -327,7 +349,7 @@ Every model is checked against the input before it is printed.
 | 10 | SATISFIABLE |
 | 20 | UNSATISFIABLE |
 | 0 | UNKNOWN: a limit was reached |
-| 1 | error: bad option, unreadable or malformed input, or a failure to write the proof or the JSON file (reported after the answer) |
+| 1 | error: bad option (including `--proof` with `--lrat`), unreadable or malformed input, or a failure to write the proof or the JSON file (reported after the answer) |
 
 `-h` / `--help` exits with 0.
 

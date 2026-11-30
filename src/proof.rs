@@ -1,4 +1,6 @@
-//! DRAT proof output (phase 6).
+//! Proof output: DRAT (phase 6) and LRAT.
+//!
+//! # DRAT
 //!
 //! A [`Solver`](crate::Solver) given a proof sink with
 //! [`Solver::set_proof`](crate::Solver::set_proof) reports every change to its
@@ -17,6 +19,38 @@
 //! [`ProofSink`] is the interface; [`DratWriter`] implements it for any
 //! [`Write`] in the textual or the binary DRAT format (the one `drat-trim`
 //! detects automatically).
+//!
+//! # LRAT
+//!
+//! A [`Solver`](crate::Solver) given an LRAT sink with
+//! [`Solver::set_lrat`](crate::Solver::set_lrat) writes an LRAT proof instead:
+//! every clause has an ID, and every added clause comes with the IDs of the
+//! clauses ("hints") that make it follow by unit propagation, in the order in
+//! which they become unit, the last one conflicting. A checker such as
+//! `lrat-check` (from the `drat-trim` repository) then needs no search. The
+//! clauses given to the solver are numbered 1, 2, … in the order of the
+//! [`Solver::add_clause`](crate::Solver::add_clause) calls (every call takes a
+//! number, also for a clause that is dropped), so that they match the clauses
+//! of the DIMACS file in order. The derived clauses take the numbers after
+//! the ones reserved for the input, in the order they are written:
+//!
+//! - every learnt clause, with the units of the level-0 literals it needs, the
+//!   reasons of the literals resolved away (by conflict analysis and by
+//!   minimisation) in trail order, then the conflict clause;
+//! - a unit clause for every literal assigned at decision level 0, with the
+//!   units of its reason's other literals and the reason;
+//! - a clause shortened by level-0 values (or with a repeated literal), with
+//!   the units of the removed literals and the original clause (which is then
+//!   deleted);
+//! - the preprocessor's resolvents and strengthened clauses (see
+//!   [`Solver::enable_preprocessing`](crate::Solver::enable_preprocessing));
+//! - the clauses of [`Solver::add_clause_with_selector`](crate::Solver::add_clause_with_selector)
+//!   and [`Solver::release_selector`](crate::Solver::release_selector), without
+//!   hints (RAT on the negated selector, which no clause contains positively);
+//! - the empty clause once the clause set is known to be UNSAT.
+//!
+//! Removed clauses are deleted by ID. [`LratSink`] is the interface;
+//! [`LratWriter`] writes the textual or the binary LRAT format.
 
 use std::io::{self, BufWriter, Write};
 
@@ -191,5 +225,220 @@ mod tests {
         let e = ProofSink::flush(&mut w).unwrap_err();
         assert_eq!(e.to_string(), "disk full");
         assert!(ProofSink::flush(&mut w).is_err(), "the failure is sticky");
+    }
+}
+
+/// Receives the clause additions and deletions of an LRAT proof.
+///
+/// As with [`ProofSink`], the methods cannot fail: a sink keeps its first error
+/// and reports it from [`LratSink::flush`].
+pub trait LratSink {
+    /// The clause `lits` (the empty slice is the empty clause) is added with
+    /// clause ID `id`; `hints` are the IDs of the clauses that make it follow
+    /// by unit propagation, in order. An empty `hints` is a RAT step on
+    /// `lits[0]` that no clause contradicts (the selector clauses).
+    fn add(&mut self, id: u64, lits: &[Lit], hints: &[u64]);
+    /// The clauses with the IDs `ids` are deleted. `last_id` is the largest ID
+    /// given out so far (the textual format starts a deletion line with it).
+    fn delete(&mut self, last_id: u64, ids: &[u64]);
+    /// Flushes buffered output. Returns the first error met since the sink was
+    /// created (by a write or by this flush), if any.
+    fn flush(&mut self) -> io::Result<()>;
+}
+
+/// The LRAT encoding written by [`LratWriter`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LratFormat {
+    /// `id lits 0 hints 0` for an addition and `id d ids 0` for a deletion,
+    /// one per line, as `lrat-check` reads.
+    #[default]
+    Text,
+    /// The binary LRAT of `drat-trim` and CaDiCaL: `a` (0x61), the ID, the
+    /// literals, 0, the hints, 0 for an addition; `d` (0x64), the IDs, 0 for a
+    /// deletion. Every number is a little-endian base-128 varint of `2 * x`
+    /// for an ID `x` and of `2 * var + sign` for a literal (1-based variable,
+    /// `sign = 1` for a negative literal), as in binary DRAT.
+    Binary,
+}
+
+/// A [`LratSink`] writing LRAT to `W` through a [`BufWriter`].
+///
+/// Consecutive deletions are written as one deletion line. After the first
+/// write error nothing more is written; the error is returned by
+/// [`LratSink::flush`] (and by [`LratWriter::finish`]).
+pub struct LratWriter<W: Write> {
+    out: BufWriter<W>,
+    format: LratFormat,
+    error: Option<io::Error>,
+    /// Deletions not written yet (merged into one line), and the `last_id` of the latest.
+    pending_deletes: Vec<u64>,
+    pending_last_id: u64,
+    /// Scratch buffer for one line / record.
+    buf: Vec<u8>,
+}
+
+/// Appends `u` as a little-endian base-128 varint.
+fn push_varint(buf: &mut Vec<u8>, mut u: u64) {
+    while u > 0x7f {
+        buf.push((u & 0x7f) as u8 | 0x80);
+        u >>= 7;
+    }
+    buf.push(u as u8);
+}
+
+impl<W: Write> LratWriter<W> {
+    pub fn new(out: W, format: LratFormat) -> Self {
+        LratWriter {
+            out: BufWriter::with_capacity(1 << 16, out),
+            format,
+            error: None,
+            pending_deletes: Vec::new(),
+            pending_last_id: 0,
+            buf: Vec::with_capacity(64),
+        }
+    }
+
+    pub fn format(&self) -> LratFormat {
+        self.format
+    }
+
+    /// Flushes and returns the inner writer, or the first error.
+    pub fn finish(mut self) -> io::Result<W> {
+        LratSink::flush(&mut self)?;
+        self.out.into_inner().map_err(|e| e.into_error())
+    }
+
+    fn write_buf(&mut self) {
+        if self.error.is_none()
+            && let Err(e) = self.out.write_all(&self.buf)
+        {
+            self.error = Some(e);
+        }
+    }
+
+    fn write_pending_deletes(&mut self) {
+        if self.pending_deletes.is_empty() {
+            return;
+        }
+        self.buf.clear();
+        match self.format {
+            LratFormat::Text => {
+                // `write!` to a Vec cannot fail.
+                let _ = write!(self.buf, "{} d ", self.pending_last_id);
+                for &id in &self.pending_deletes {
+                    let _ = write!(self.buf, "{id} ");
+                }
+                self.buf.extend_from_slice(b"0\n");
+            }
+            LratFormat::Binary => {
+                self.buf.push(b'd');
+                for &id in &self.pending_deletes {
+                    push_varint(&mut self.buf, 2 * id);
+                }
+                self.buf.push(0);
+            }
+        }
+        self.pending_deletes.clear();
+        self.write_buf();
+    }
+}
+
+impl<W: Write> LratSink for LratWriter<W> {
+    fn add(&mut self, id: u64, lits: &[Lit], hints: &[u64]) {
+        if self.error.is_some() {
+            return;
+        }
+        self.write_pending_deletes();
+        self.buf.clear();
+        match self.format {
+            LratFormat::Text => {
+                let _ = write!(self.buf, "{id} ");
+                for &l in lits {
+                    let _ = write!(self.buf, "{} ", l.to_dimacs());
+                }
+                self.buf.extend_from_slice(b"0 ");
+                for &h in hints {
+                    let _ = write!(self.buf, "{h} ");
+                }
+                self.buf.extend_from_slice(b"0\n");
+            }
+            LratFormat::Binary => {
+                self.buf.push(b'a');
+                push_varint(&mut self.buf, 2 * id);
+                for &l in lits {
+                    // `Lit` is `2 * var + sign` with a 0-based var; LRAT's var is 1-based.
+                    push_varint(&mut self.buf, l.0 as u64 + 2);
+                }
+                self.buf.push(0);
+                for &h in hints {
+                    push_varint(&mut self.buf, 2 * h);
+                }
+                self.buf.push(0);
+            }
+        }
+        self.write_buf();
+    }
+
+    fn delete(&mut self, last_id: u64, ids: &[u64]) {
+        if self.error.is_some() {
+            return;
+        }
+        self.pending_deletes.extend_from_slice(ids);
+        self.pending_last_id = last_id;
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.error.is_none() {
+            self.write_pending_deletes();
+        }
+        if let Some(e) = self.error.take() {
+            // Keep reporting a failure on later calls, without the original error value.
+            self.error = Some(io::Error::new(e.kind(), e.to_string()));
+            return Err(e);
+        }
+        if let Err(e) = self.out.flush() {
+            self.error = Some(io::Error::new(e.kind(), e.to_string()));
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lrat_tests {
+    use super::*;
+    use crate::types::Var;
+
+    fn lits(ds: &[i32]) -> Vec<Lit> {
+        ds.iter().map(|&d| Lit::new(Var(d.unsigned_abs() - 1), d < 0)).collect()
+    }
+
+    #[test]
+    fn lrat_text_format_merges_deletions() {
+        let mut w = LratWriter::new(Vec::new(), LratFormat::Text);
+        w.add(5, &lits(&[1, -2]), &[1, 3]);
+        w.delete(5, &[1]);
+        w.delete(5, &[3]);
+        w.add(6, &[], &[5, 2]);
+        w.delete(6, &[5]);
+        let out = w.finish().unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "5 1 -2 0 1 3 0\n5 d 1 3 0\n6 0 5 2 0\n6 d 5 0\n");
+    }
+
+    #[test]
+    fn lrat_binary_format() {
+        let mut w = LratWriter::new(Vec::new(), LratFormat::Binary);
+        // id 70 -> 140 = 0x8C 0x01; literal 1 -> 2, -2 -> 5; hint 1 -> 2, 64 -> 128 = 0x80 0x01.
+        w.add(70, &lits(&[1, -2]), &[1, 64]);
+        w.delete(70, &[3]);
+        w.delete(70, &[4]);
+        w.add(71, &[], &[70]);
+        let out = w.finish().unwrap();
+        assert_eq!(
+            out,
+            vec![
+                b'a', 0x8C, 0x01, 2, 5, 0, 2, 0x80, 0x01, 0, b'd', 6, 8, 0, b'a', 0x8E, 0x01, 0, 0x8C, 0x01, 0
+            ]
+        );
     }
 }

@@ -17,7 +17,7 @@ oxisat は MiniSat 2.2 の `core/Solver.cc` の構成に関数単位で沿って
 | `branch` | `BranchHeuristic`，`Vsids`，`Vmtf` | `core/Solver.cc` の VSIDS の部分 |
 | `restart` | `RestartPolicy`，`Luby`，`Glucose` | `Solver::solve_` のリスタートのループ |
 | `reduction` | `ReductionPolicy`，`ActivityReduction`，`LbdReduction` | `reduceDB` と節の活性度 |
-| `proof` | `ProofSink`，`DratWriter`，`DratFormat` | （MiniSat の DRUP パッチ） |
+| `proof` | `ProofSink`，`DratWriter`，`DratFormat`．`LratSink`，`LratWriter`，`LratFormat`（ソルバー側の LRAT の処理は `solver/lrat.rs`） | （MiniSat の DRUP パッチ）．LRAT は MiniSat には無い |
 | `progress` | `ProgressSink`，`ProgressTable`，`Progress` | `Solver::solve_`／`search` の `verbosity >= 1` の表 |
 | `check` | `check_model` | |
 | `reference` | テストの基準として残している素朴な DPLL | |
@@ -27,7 +27,7 @@ oxisat は MiniSat 2.2 の `core/Solver.cc` の構成に関数単位で沿って
 
 ## 節アリーナ
 
-節はすべて 1 本の平坦な `Vec<u32>` のアリーナに置かれ，ヘッダ語のオフセットである `CRef` で参照されます．節ごとのメモリ確保も `Rc`/`RefCell` もありません．節はヘッダ語，リテラル，そして学習節ではさらに活性度を `f32` のビット列で持つ追加の 1 語からなります．
+節はすべて 1 本の平坦な `Vec<u32>` のアリーナに置かれ，ヘッダ語のオフセットである `CRef` で参照されます．節ごとのメモリ確保も `Rc`/`RefCell` もありません．節はヘッダ語，リテラル，そして学習節ではさらに活性度を `f32` のビット列で持つ追加の 1 語からなります．LRAT 証明を書いている間は，各節の前に LRAT の節 ID を持つ 2 語が付きます．この 2 語はアリーナの語数の勘定に入れないので，ガベージコレクションは ID が無いときと同じ時点で起きます．
 
 ```text
  31                               6   5   4   3   2   1   0

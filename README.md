@@ -6,7 +6,8 @@ oxisat is an unofficial pure-Rust port of the [MiniSat 2.2](http://minisat.se/) 
 solver, written for learning and research. It is not affiliated with the MiniSat authors.
 With its default configuration it searches exactly as C++ MiniSat 2.2.0: on every
 instance of the SATLIB sets checked, the conflict, decision and propagation counts are
-identical. It writes DRAT proofs of unsatisfiability that drat-trim verifies, and its
+identical. It writes DRAT proofs of unsatisfiability that drat-trim verifies, or LRAT
+proofs (with the hints of every derived clause) that lrat-check verifies, and its
 decision heuristic (VSIDS / VMTF), restart policy (Luby / Glucose) and learnt-clause
 reduction (activity / LBD) are swappable type parameters. Variable elimination, MiniSat's
 `simp` preprocessor, is opt-in (`-pre`); with it the counts equal those of C++ MiniSat's
@@ -26,6 +27,7 @@ A few options, from `oxisat --help`:
 ```text
   --proof <path>, --proof=<path>  write a DRAT proof to <path>
   --proof-format text|binary      DRAT format (default: text)
+  --lrat <path>, --lrat=<path>    write an LRAT proof to <path> (not with --proof)
   -branch=vsids|vmtf           decision heuristic (default: vsids)
   -restart=luby|glucose        restart policy (default: luby)
   -reduce=activity|lbd         learnt-clause reduction (default: activity)
@@ -49,7 +51,7 @@ assert_eq!(s.solve(), SolveResult::Sat);
 - [Library](docs/library.md): `Solver`, `SolverOptions`, preprocessing (variable elimination), assumptions, limited solving (conflicts, propagations, time) and heuristic reset, fixed values, selectors, minimal cores and model enumeration, proofs, progress reports, choosing components
 - [Architecture](docs/architecture.md): modules, clause arena, watches, component hooks, unsafe code
 - [Components](docs/components.md): the three traits, their implementations and a comparison
-- [Verification](docs/verification.md): tests, exactness against C++ MiniSat, DRAT checking
+- [Verification](docs/verification.md): tests, exactness against C++ MiniSat, DRAT and LRAT checking
 - [Benchmarks](docs/benchmarks.md): measurements of each step of the reimplementation
 
 ## License

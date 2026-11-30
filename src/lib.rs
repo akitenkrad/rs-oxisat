@@ -38,7 +38,10 @@
 //! solver writes every learnt clause, every clause deletion, every clause
 //! shortened at level 0 and the final empty clause, in the textual or binary
 //! DRAT format that `drat-trim` checks. The proof sink only observes, so the
-//! search (and its statistics) is the same with or without it.
+//! search (and its statistics) is the same with or without it. With
+//! [`Solver::set_lrat`] the solver writes an LRAT proof instead (textual or
+//! binary), in which every derived clause carries the IDs of the clauses it
+//! follows from, as `lrat-check` reads; the search is again unchanged.
 //!
 //! The solver is also a platform for comparing components: the decision
 //! heuristic ([`BranchHeuristic`]: [`Vsids`], [`Vmtf`]), the restart policy
@@ -79,7 +82,7 @@ pub use branch::{BranchHeuristic, Vmtf, Vsids};
 pub use check::check_model;
 pub use dimacs::{Cnf, ParseError, ParseErrorKind, ParseWarning};
 pub use progress::{Progress, ProgressSink, ProgressTable};
-pub use proof::{DratFormat, DratWriter, ProofSink};
+pub use proof::{DratFormat, DratWriter, LratFormat, LratSink, LratWriter, ProofSink};
 pub use reduction::{ActivityReduction, LbdReduction, ReductionPolicy};
 pub use restart::{Glucose, Luby, RestartPolicy};
 pub use solver::{CoreResult, InterruptHandle, Models, SimpOptions, SimpStats, SolveResult, Solver, SolverOptions, Stats};

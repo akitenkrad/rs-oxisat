@@ -37,6 +37,11 @@
 //! components are statically dispatched; the default solver searches exactly as
 //! before.
 //!
+//! LRAT proofs ([`Solver::set_lrat`], [`crate::proof`]) are written instead of
+//! DRAT when an [`LratSink`](crate::proof::LratSink) is set: clauses then carry
+//! IDs (two arena words each, only while LRAT is on), and each derived clause
+//! comes with the IDs of the clauses it follows from (`solver/lrat.rs`).
+//!
 //! Setting the environment variable `OXISAT_TRACE=1` when a solver is created
 //! makes it print every decision, conflict and learnt clause to stderr (see
 //! [`Solver::with_options`]).
@@ -53,6 +58,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod lrat;
 mod simp;
 
 pub use simp::{SimpOptions, SimpStats};
@@ -384,6 +390,23 @@ impl std::fmt::Debug for ProofSlot {
     }
 }
 
+/// The optional LRAT state of a [`Solver`] ([`Solver::set_lrat`]). A clone of a
+/// solver has none, like the proof sink.
+#[derive(Default)]
+struct LratSlot(Option<Box<lrat::Lrat>>);
+
+impl Clone for LratSlot {
+    fn clone(&self) -> Self {
+        LratSlot(None)
+    }
+}
+
+impl std::fmt::Debug for LratSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "Some(<LRAT sink>)" } else { "None" })
+    }
+}
+
 /// The optional progress sink of a [`Solver`]. A clone of a solver has none,
 /// like the proof sink.
 #[derive(Default)]
@@ -611,6 +634,13 @@ pub struct Solver<B: BranchHeuristic = Vsids, R: RestartPolicy = Luby, D: Reduct
     proof: ProofSlot,
     /// The empty clause has been written to the proof.
     proof_empty_written: bool,
+    /// The LRAT proof state, if one is written ([`Solver::set_lrat`]). `None`
+    /// costs the default solver one branch per `propagate`, conflict, added or
+    /// removed clause.
+    lrat: LratSlot,
+    /// Number of [`Solver::add_clause`] calls so far (the LRAT ID of the next
+    /// input clause is this plus one).
+    added_clauses: u64,
 
     // Resource limits of `solve_limited` (MiniSat's `conflict_budget`,
     // `propagation_budget`, `asynch_interrupt`).
@@ -768,6 +798,8 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
             trace,
             proof: ProofSlot(None),
             proof_empty_written: false,
+            lrat: LratSlot(None),
+            added_clauses: 0,
             conflict_budget: None,
             propagation_budget: None,
             conflict_limit: u64::MAX,
@@ -809,7 +841,14 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     ///
     /// The sink only observes; the search is identical with and without one.
     /// Without a sink the cost is one branch per learnt or removed clause.
+    ///
+    /// # Panics
+    /// If an LRAT sink is set ([`Solver::set_lrat`]): a solver writes one proof.
     pub fn set_proof(&mut self, sink: Box<dyn ProofSink + Send>) {
+        assert!(
+            self.lrat.0.is_none(),
+            "set_proof: an LRAT proof is set already (DRAT and LRAT cannot be combined)"
+        );
         self.proof.0 = Some(sink);
     }
 
@@ -891,8 +930,13 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
         progress / n
     }
 
-    /// Writes the empty clause to the proof, once.
+    /// Writes the empty clause to the proof, once. (An LRAT proof gets it where
+    /// the contradiction is found, with its hints.)
     fn proof_empty_clause(&mut self) {
+        debug_assert!(
+            self.lrat.0.as_ref().is_none_or(|l| l.empty_written),
+            "LRAT: UNSAT without an empty clause"
+        );
         if let Some(p) = self.proof.0.as_mut()
             && !self.proof_empty_written
         {
@@ -963,24 +1007,36 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// [`Solver::is_eliminated`]).
     pub fn add_clause(&mut self, lits: &[Lit]) -> bool {
         assert_eq!(self.decision_level(), 0, "add_clause must be called at decision level 0");
+        self.added_clauses += 1;
+        let id = if self.lrat.0.is_some() { self.lrat_input_id() } else { 0 };
         if !self.ok {
             return false;
         }
         for l in lits {
             assert!(l.var().index() < self.num_vars(), "literal {l} uses an undeclared variable");
         }
+        self.add_given_clause(lits, id)
+    }
+
+    /// [`Solver::add_clause`] after the checks: an input clause, or a selector
+    /// lemma already written to the proof. `id` is its LRAT ID (0 without LRAT).
+    fn add_given_clause(&mut self, lits: &[Lit], id: u64) -> bool {
         if self.simp.is_some() {
             self.revive_lits(lits);
-            return self.simp_add_clause(lits, false);
+            return self.simp_add_clause(lits, false, &[id]);
         }
-        self.add_clause_core(lits, false)
+        self.add_clause_core(lits, false, &[id])
     }
 
     /// MiniSat's `Solver::addClause_` (the caller has checked `ok` and the
     /// variables). `derived`: the clause is not an input clause but one the
     /// preprocessor derived (a resolvent), so the proof gets the clause as
     /// stored (after level-0 simplification) as a lemma, and no deletion.
-    fn add_clause_core(&mut self, lits: &[Lit], derived: bool) -> bool {
+    ///
+    /// `hints` (LRAT only): for a given clause, its ID alone; for a derived
+    /// clause, the IDs of the clauses it follows from (after the units of its
+    /// literals false at level 0, which are added here).
+    fn add_clause_core(&mut self, lits: &[Lit], derived: bool, hints: &[u64]) -> bool {
         let mut ps = lits.to_vec();
         ps.sort_unstable();
         // As MiniSat: `p` is the last kept literal; sorting puts `x`, `¬x` side by side.
@@ -1002,6 +1058,12 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
             }
         }
         ps.truncate(j);
+
+        let lrat_id = if self.lrat.0.is_some() {
+            self.lrat_add_clause(lits, &ps, derived, dropped_false, hints)
+        } else {
+            0
+        };
 
         // Proof (as MiniSat's DRUP patch): a clause shortened by level-0 false
         // literals is added in its short form and the original is deleted. If
@@ -1033,6 +1095,9 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
                 false
             }
             1 => {
+                if lrat_id != 0 {
+                    self.lrat_set_unit(ps[0].var(), lrat_id);
+                }
                 self.unchecked_enqueue(ps[0], None);
                 self.ok = self.propagate().is_none();
                 if !self.ok {
@@ -1042,6 +1107,9 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
             }
             _ => {
                 let cr = self.ca.alloc(&ps, false);
+                if lrat_id != 0 {
+                    self.ca.set_id(cr, lrat_id);
+                }
                 self.clauses.push(cr);
                 self.attach_clause(cr);
                 true
@@ -1354,6 +1422,10 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
             // A failure stays in the sink and is reported by `flush_proof`.
             let _ = p.flush();
         }
+        if let Some(l) = self.lrat.0.as_mut() {
+            // Likewise, reported by `flush_lrat`.
+            let _ = l.sink.flush();
+        }
         status
     }
 
@@ -1520,8 +1592,9 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// A selector must appear only through these methods (negated in clauses,
     /// positive in assumptions). Then every guarded clause and the final `¬s`
     /// are RAT on `¬s` (no clause contains `s`), and the methods write them to
-    /// the DRAT proof with `¬s` first, so a proof written by a solver that uses
-    /// selectors still checks against the original CNF.
+    /// the DRAT or LRAT proof with `¬s` first (in LRAT without hints), so a
+    /// proof written by a solver that uses selectors still checks against the
+    /// original CNF.
     ///
     /// ```
     /// use oxisat::{SolveResult, Solver};
@@ -1541,7 +1614,7 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     }
 
     /// Adds the clause `¬selector ∨ lits`: `lits` holds only while `selector` is
-    /// assumed (see [`Solver::new_selector`]). With a proof sink, the clause is
+    /// assumed (see [`Solver::new_selector`]). With a proof sink (DRAT or LRAT), the clause is
     /// first written to the proof as a lemma, with `¬selector` first (the RAT
     /// pivot). Returns as [`Solver::add_clause`].
     ///
@@ -1564,20 +1637,27 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// Adds a clause that the original CNF does not contain but that is RAT on
     /// its first literal: written to the proof as an addition, then added as by
     /// [`Solver::add_clause`].
+    ///
+    /// With LRAT, the lemma takes the next derived-clause ID and is written
+    /// without hints (a RAT step that no clause contradicts); it does not take
+    /// an input-clause ID.
     fn add_lemma(&mut self, c: &[Lit]) -> bool {
+        assert_eq!(self.decision_level(), 0, "add_clause must be called at decision level 0");
         for l in c {
             assert!(l.var().index() < self.num_vars(), "literal {l} uses an undeclared variable");
         }
-        if self.ok && self.simp.is_some() {
+        if !self.ok {
+            return false;
+        }
+        if self.simp.is_some() {
             // Before the lemma goes to the proof (which makes revival panic).
             self.revive_lits(c);
         }
-        if self.ok
-            && let Some(p) = self.proof.0.as_mut()
-        {
+        if let Some(p) = self.proof.0.as_mut() {
             p.add(c);
         }
-        self.add_clause(c)
+        let id = if self.lrat.0.is_some() { self.lrat_add_lemma(c, &[]) } else { 0 };
+        self.add_given_clause(c, id)
     }
 
     /// Shrinks the assumptions of an UNSAT call to a minimal UNSAT subset: one
@@ -1942,8 +2022,12 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// [`Solver::remove_clause`]; the deletion goes to the proof if `write_proof`.
     fn remove_clause_impl(&mut self, cr: CRef, write_proof: bool) {
         debug_assert!(self.decision_level() == 0 || !self.locked(cr), "a locked clause removed above level 0");
-        if write_proof && let Some(p) = self.proof.0.as_mut() {
-            p.delete(self.ca.lits(cr));
+        if write_proof {
+            if let Some(p) = self.proof.0.as_mut() {
+                p.delete(self.ca.lits(cr));
+            } else if self.lrat.0.is_some() {
+                self.lrat_delete(self.ca.id(cr));
+            }
         }
         self.detach_clause_lazy(cr);
         // Don't leave pointers to freed memory.
@@ -2056,7 +2140,17 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// A port of MiniSat 2.2's `Solver::propagate`; `i` and `j` are its read and
     /// write cursors over the watch list. As there, all dirty watch lists are
     /// cleaned first, so no watcher of a deleted clause is ever visited.
+    #[inline]
     pub(crate) fn propagate(&mut self) -> Option<CRef> {
+        let confl = self.propagate_core();
+        if self.lrat.0.is_some() && self.trail_lim.is_empty() {
+            self.lrat_level0(confl);
+        }
+        confl
+    }
+
+    /// [`Solver::propagate`] without the LRAT bookkeeping (MiniSat's `propagate`).
+    fn propagate_core(&mut self) -> Option<CRef> {
         let mut confl = None;
         let mut num_props = 0u64;
         self.clean_all_watches();
@@ -2475,6 +2569,7 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// for the live words, then swaps it in.
     fn garbage_collect(&mut self) {
         let mut to = ClauseAllocator::with_capacity(self.ca.len_words() - self.ca.wasted());
+        to.clause_ids = self.ca.clause_ids;
         if self.simp.is_some() {
             // MiniSat's `SimpSolver::garbageCollect`.
             self.clean_up_clauses();
@@ -2630,11 +2725,16 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
                 if let Some(p) = self.proof.0.as_mut() {
                     p.add(&learnt);
                 }
+                // LRAT: the hints follow the reasons, so before backjumping.
+                let lrat_id = if self.lrat.0.is_some() { self.lrat_learnt(confl, &learnt) } else { 0 };
                 self.cancel_until(bt_level);
                 self.stats.learnts += 1;
                 self.stats.learnt_literals += learnt.len() as u64;
                 if learnt.len() == 1 {
                     self.learnt_units.push(learnt[0]);
+                    if lrat_id != 0 {
+                        self.lrat_set_unit(learnt[0].var(), lrat_id);
+                    }
                     self.unchecked_enqueue(learnt[0], None);
                 } else {
                     let cr = if D::STORES_LBD {
@@ -2642,6 +2742,9 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
                     } else {
                         self.ca.alloc(&learnt, true)
                     };
+                    if lrat_id != 0 {
+                        self.ca.set_id(cr, lrat_id);
+                    }
                     self.learnts.push(cr);
                     self.attach_clause(cr);
                     self.reduction.on_learnt(&mut self.ca, &self.learnts, cr);

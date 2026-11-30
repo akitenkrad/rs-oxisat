@@ -21,6 +21,8 @@ Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 0 = UNKNOWN (a limit was reache
 Proof output:
   --proof <path>, --proof=<path>  write a DRAT proof to <path>
   --proof-format text|binary      DRAT format (default: text)
+  --lrat <path>, --lrat=<path>    write an LRAT proof to <path> (not with --proof)
+  --lrat-format text|binary       LRAT format (default: text)
 
 Options (MiniSat 2.2 core syntax and defaults):
   -rnd-init, -no-rnd-init      randomise the initial activity (default: off)
@@ -208,6 +210,15 @@ target/release/oxisat --proof out.drat file.cnf
 drat-trim file.cnf out.drat
 ```
 
+`--lrat <path>`（または `--lrat=<path>`）は代わりに LRAT 証明を書き出します．形式は `--lrat-format text|binary` で選びます（既定は `text`）．中身は [library.ja.md](library.ja.md#lrat-証明) を参照してください．入力節にはファイル内の順に 1，2，… と ID を振り（ソルバーが恒真や充足済みとして捨てる節も数えます），導いた節にはファイルの節の数より後の ID を振るので，証明はファイルそのものに対して検査できます．`--lrat` なしの `--lrat-format` はエラーで，`--lrat` と `--proof` を同時に指定するのもエラーです（終了コード 1．1 回の実行で書く証明は 1 つです）．DRAT と同じく，答えが SAT のときも証明は書き出され，探索とその統計は変わらず，`-pre` とも併用できます．テキスト形式は drat-trim のリポジトリにある `lrat-check` で検査できます．
+
+```bash
+target/release/oxisat --lrat out.lrat file.cnf
+lrat-check file.cnf out.lrat    # prints "c VERIFIED"
+```
+
+`lrat-check` はテキスト形式しか読まないので，バイナリの証明は先にテキストに戻します（`scripts/check-lrat.sh` はそうしています）．なお，`lrat-check` は «ヒントが衝突に至らずに終わる空節» を受け付けてしまいます（[verification.ja.md](verification.ja.md#scriptscheck-lratsh-lrat-証明) を参照）．
+
 ## 出力
 
 統計を `c` 行で出力し，その後に答えを出力します（既定の `-verb=1` のとき）．例:
@@ -259,7 +270,7 @@ v -1 2 -3 0
 | 10 | SATISFIABLE |
 | 20 | UNSATISFIABLE |
 | 0 | UNKNOWN: 制限に達した |
-| 1 | エラー: 不正なオプション，読めない・形式の誤った入力，証明または JSON ファイルの書き込みの失敗（答えの後に報告） |
+| 1 | エラー: 不正なオプション（`--proof` と `--lrat` の併用を含む），読めない・形式の誤った入力，証明または JSON ファイルの書き込みの失敗（答えの後に報告） |
 
 `-h` / `--help` は 0 で終了します．
 

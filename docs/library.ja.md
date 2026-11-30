@@ -2,7 +2,7 @@
 
 # ライブラリ
 
-クレート `oxisat`（ライブラリ名も `oxisat`）は，ソルバー，そのオプションと統計，DIMACS パーサ，モデル検査，DRAT 証明の出力，差し替え可能なコンポーネントを公開しています．依存クレートはありません．
+クレート `oxisat`（ライブラリ名も `oxisat`）は，ソルバー，そのオプションと統計，DIMACS パーサ，モデル検査，DRAT と LRAT の証明の出力，差し替え可能なコンポーネントを公開しています．依存クレートはありません．
 
 ```toml
 [dependencies]
@@ -51,6 +51,7 @@ println!("{} conflicts, {} decisions", s.stats().conflicts, s.stats().decisions)
 | `model()` | 最後に成功した `solve` または `solve_with` の割り当て．変数で添字づけされる（前処理を使うときは消去した変数も含む） |
 | `stats()` | `Stats`: 決定，ランダムな決定，伝播，衝突，学習節とそのリテラル，リスタート，削減，削除した学習節，ガベージコレクションの回数（`solve` の呼び出しをまたいで累積する）．`Stats::to_json()` で JSON にできる |
 | `set_progress(sink)` | 探索中の進捗報告．MiniSat の `-verb=1` の表にあたる．[進捗表示](#進捗表示) を参照 |
+| `set_proof(sink)`，`set_lrat(sink, n)` | DRAT 証明，または LRAT 証明（両方は不可）．[DRAT 証明](#drat-証明) と [LRAT 証明](#lrat-証明) を参照 |
 | `okay()` | ソルバーが UNSAT の状態になったら `false` |
 | `num_vars()`，`num_clauses()`，`num_learnts()`，`learnt_clauses()` | 各種の数と学習節 |
 
@@ -272,7 +273,7 @@ assert_eq!(s.solve_with(&[a.neg_lit()]), SolveResult::Sat);
 
 **消去した変数の復活（MiniSat には無い）．** MiniSat は，消去した変数が再び使われないことを assert で前提にしています．oxisat は代わりに，CaDiCaL の `restore` と同じように，その変数を復活させます．対象は，節（`add_clause`，`add_clause_with_selector`），仮定，`models` の射影，`freeze` に消去した変数が現れたときです．消去のときに取り除いた節（両方の極性）を節集合に戻し，戻した節に含まれる消去済みの変数も再帰的に復活させ，モデルの拡張に使う節からその変数の分を除き，決定変数に戻します．復活した変数は凍結しないので，次の `eliminate` でまた消去されることがあります．ただし，仮定はその呼び出しの間，`models` の変数（とその選択変数）は列挙の間，`minimize_core` の仮定はその実行の間，`new_selector` の選択変数はずっと凍結します．射影なしの `models` はすべての変数を列挙するので，消去したすべての変数を復活させます．
 
-**証明．** 証明のシンクがあるときは，融合節と強化した節を補題として（どちらも RUP です），消去や包摂で取り除いた節を削除として書きます．消去した変数ごとに，融合節を先に，削除を後に書きます．復活は DRAT で正当化できないので，**証明のシンクがあるときに復活が必要になると panic します**（メッセージにそう書いてあります）．後で節・仮定・射影に使う変数は，消去の前に `freeze` しておいてください．
+**証明．** 証明のシンクがあるときは，融合節と強化した節を補題として（どちらも RUP です），消去や包摂で取り除いた節を削除として書きます．消去した変数ごとに，融合節を先に，削除を後に書きます．LRAT 証明では，融合節のヒントはレベル 0 で偽のリテラルの単位節と 2 つの元の節，自己包摂による強化のヒントは包摂する節（またはレベル 0 のリテラルの単位節）と強化される節そのもの，非対称分岐で短くした節のヒントは «節の残りを反駁した伝播の連鎖» です．復活は証明で正当化できないので，**証明のシンクがあるときに復活が必要になると，DRAT でも LRAT でも panic します**（メッセージにそう書いてあります）．後で節・仮定・射影に使う変数は，消去の前に `freeze` しておいてください．
 
 **レベル 0 で確定した値．** 消去した変数について `fixed_value` は `None` です．変数を消去しても，その変数を含む学習節は（MiniSat と同じく）残るので，インクリメンタルに使っていると，そうした学習節がレベル 0 でその変数を割り当てることがあります．そのとき `fixed_literals()`（トレイルの一部）にはそのリテラルが現れます．このリテラルも節集合から導かれるものです．
 
@@ -304,7 +305,9 @@ assert_eq!(s.solve_with(&[a.neg_lit()]), SolveResult::Sat);
 | 前処理ありの `solve_with(&a)` | `SimpSolver::solve(assumps)` | 仮定を呼び出しの間だけ凍結する（`extra_frozen`） |
 | 前処理ありの `model()` | `extendModel` 後の `model` | |
 | `simp_stats()` | `eliminated_vars`，`merges`，`asymm_lits` | 拡張（構造体で返す） |
-| 消去した変数の復活 | —（assert） | 拡張．証明のシンクがあると panic する |
+| 消去した変数の復活 | —（assert） | 拡張．証明のシンクがあると（DRAT でも LRAT でも）panic する |
+| `set_proof(sink)` | MiniSat 2.2 の DRUP パッチ（リリース版には無い） | DRAT．テキストまたはバイナリ |
+| `set_lrat(sink, n)` | — | 拡張．LRAT．テキストまたはバイナリ |
 
 ### DIMACS ファイルから
 
@@ -421,6 +424,53 @@ drop(s.take_proof()); // closes the file
 `add_clause_with_selector` と `release_selector` で加えた節（したがってモデルの列挙の阻止節も）は，入力の CNF に含まれないので，追加として証明に書きます．これらは先頭のリテラルについて RAT です（[選択変数](#選択変数) を参照）．開始後にそれ以外の方法で加えた節は書きません．入力と同じく，検査器に渡す CNF に含める必要があります．前処理を使うときは，融合節と強化した節を補題として，前処理が取り除いた節を削除として書きます（[前処理](#前処理変数消去) を参照）．シンクがあるときに消去した変数を復活させようとすると panic します．
 
 シンクのメソッド（`add`，`delete`，`flush`）は探索中に失敗しません．ライタは最初の I/O エラーを保持して `flush` で返すので，I/O の問題で探索が変わることはありません．証明の有無にかかわらず，探索とその統計は同じです．`has_proof()` はシンクが設定されているかを返し，`take_proof()` はフラッシュせずにシンクを取り外します．証明をメモリに集めたいときは `ProofSink` を自分で実装します．
+
+## LRAT 証明
+
+`Solver::set_lrat(sink, num_input_clauses)` で `LratSink` を設定すると，代わりに LRAT 証明を受け取ります．すべての節に ID があり，ソルバーが導いた節には «その節が単位伝播で導かれることを示す節の ID»（ヒント）が順に付きます．最後のヒントが衝突する節です．`lrat-check`（drat-trim のリポジトリにある）などの検査器はヒントをたどるだけで済みます．`LratWriter` はテキスト形式（`id lits 0 hints 0`，削除は `id d ids 0`）か，バイナリ形式（drat-trim や CaDiCaL と同じ，可変長整数の `a` / `d` レコード）で書き出します．
+
+```rust
+use std::fs::File;
+use oxisat::{LratFormat, LratWriter, SolveResult, Solver};
+
+let mut s = Solver::new();
+let (a, b) = (s.new_var(), s.new_var());
+let clauses = [[a.pos_lit(), b.pos_lit()], [a.pos_lit(), b.neg_lit()], [a.neg_lit(), b.pos_lit()], [a.neg_lit(), b.neg_lit()]];
+// Before the first clause; the input clauses take the IDs 1..=4.
+s.set_lrat(Box::new(LratWriter::new(File::create("out.lrat")?, LratFormat::Text)), clauses.len() as u64);
+for c in &clauses {
+    s.add_clause(c);
+}
+assert_eq!(s.solve(), SolveResult::Unsat);
+s.flush_lrat()?; // reports the first write error, if any
+drop(s.take_lrat()); // closes the file
+```
+
+**節の ID．** `add_clause` に渡した節には，呼び出しの順に 1，2，… と番号を振ります．ソルバーが捨てた節（恒真な節，レベル 0 で充足済みの節，ソルバーが UNSAT になった後に加えた節）も番号を 1 つ消費します．したがって DIMACS ファイルを順に読み込めば ID はファイル内の節の位置と一致し，検査器にはそのファイルをそのまま渡せます．導いた節には，書き出した順に `num_input_clauses + 1` から番号を振ります．`num_input_clauses` は後で加える節も含めたすべての入力節を覆う必要があります（多めでも構いません）．それより多くの入力節を加えると panic します．
+
+**書き出すもの．**
+
+| ステップ | ヒント |
+|---|---|
+| 学習節 | 必要なレベル 0 のリテラルの単位節，解析で消したリテラルの理由節（衝突解析と最小化の両方．`ccmin_mode` によらない）をトレイルの順に，最後に衝突節 |
+| 決定レベル 0 で割り当てた各リテラルの単位節（割り当てた時点で書く） | 理由節のほかのリテラルの単位節，最後に理由節 |
+| レベル 0 の値で短くなった入力節，またはリテラルが重複した入力節 | 取り除いたリテラルの単位節，最後に元の節（元の節はその後に削除する） |
+| 融合節，強化した節（前処理） | [前処理](#前処理変数消去) を参照 |
+| `add_clause_with_selector`，`release_selector` の節（したがって `models` の節も） | なし．`¬s` についての RAT のステップ．`s` を含む節は無いので，反対のリテラルを含む節も無い |
+| 空節 | 衝突節のリテラルの単位節，最後に衝突節 |
+
+取り除いた節（`reduce_db`，`simplify`，前処理による）は ID で削除します．ライタは連続する削除を 1 行にまとめます．仮定が原因の UNSAT では，DRAT と同じく空節を書きません．
+
+`lrat-check` は，ヒントの無いステップを «先頭のリテラルの否定がそれまでどの節にも現れていない» ときに受け付けます．選択変数の節はこれに当たります．`models`，`minimize_core`，選択変数の節の後に書いた証明で確かめています（`tests/lrat.rs`）．
+
+**決まり．**
+
+- DRAT と LRAT は同時に使えません．DRAT のシンクがあると `set_lrat` が，LRAT のシンクがあると `set_proof` が panic します．
+- `set_lrat` は最初の `add_clause` より前に呼びます（変数は先に作ってあっても構いません）．
+- 消去した変数の復活は，DRAT と同じく panic します．
+- LRAT の有無にかかわらず，探索とその統計は同じです．LRAT を有効にすると，各節がアリーナ上に ID 用の 2 語を余分に持ちます（ガベージコレクションの勘定には入れないので，回収は同じ時点で起きます）．無効なら何も持ちません．
+
+`has_lrat()`，`flush_lrat()`，`take_lrat()` は DRAT のメソッドに対応します．証明をメモリに集めたいときは `LratSink`（`add(id, lits, hints)`，`delete(last_id, ids)`，`flush`）を自分で実装します．
 
 ## 進捗表示
 

@@ -1,6 +1,6 @@
 [package]
 name = "oxisat"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "An unofficial pure-Rust reimplementation of the MiniSat 2.2 CDCL SAT solver, with DRAT proofs and swappable components"
 license = "MIT"

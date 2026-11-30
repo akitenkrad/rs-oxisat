@@ -5,7 +5,7 @@
 oxisat is checked in three independent ways: the Rust test suite (answers, models,
 learnt clauses and proofs against built-in oracles), instance-by-instance comparison
 with the C++ MiniSat 2.2.0 core solver (the search statistics must be identical), and
-DRAT proof checking with drat-trim. The preprocessor (`-pre`) is compared in the same
+proof checking: DRAT with drat-trim, LRAT with lrat-check. The preprocessor (`-pre`) is compared in the same
 way with the C++ MiniSat 2.2.0 `simp` solver.
 
 In short: **the default search equals MiniSat's core solver; with `-pre` it equals
@@ -16,7 +16,7 @@ without the preprocessor, since there is nothing in MiniSat to compare it with).
 ## Test suite
 
 ```bash
-cargo test                                   # unit, edge-case, CLI, differential, learning, stress, DRAT
+cargo test                                   # unit, edge-case, CLI, differential, learning, stress, DRAT, LRAT
 cargo test --release -- --include-ignored    # also the slow SATLIB proof tests
 cargo clippy --all-targets -- -D warnings
 ```
@@ -27,6 +27,7 @@ cargo clippy --all-targets -- -D warnings
 | `tests/learning.rs` | every learnt clause `C` is implied by the input (`CNF ∧ ¬C` is UNSAT by the reference DPLL), on 300 instances with 20–40 variables, also with each minimisation mode |
 | `tests/stress.rs` | options that make restarts, reductions, simplification and garbage collection fire constantly; answers against the reference and splr; the test asserts that those paths actually ran. In debug builds every garbage collection also checks the clause-database invariants |
 | `tests/drat.rs` | every UNSAT proof, text and binary, is checked by a small forward RUP checker in `tests/common`; answers and statistics are identical with and without a proof; with drat-trim present, some proofs (and the CLI's) are also checked by it |
+| `tests/lrat.rs` | LRAT proofs. Every UNSAT proof, text and binary (which must hold the same steps), is checked by the small LRAT checker in `tests/common/lrat.rs`, which replays the hints with `lrat-check`'s rules but rejects every step whose hints end without a conflict (except a hint-free RAT step whose pivot's negation never occurred); answers and statistics are identical with and without LRAT. Random 3-SAT at the threshold under `ccmin_mode` 0, 1 and 2, random decisions, aggressive restarts / reductions / GC, the seven other component combinations, and the preprocessor (default, `asymm` with `grow`, `rcheck`, mixed-width CNFs where it does more); hand-made instances (UNSAT found while adding clauses, an empty input clause, clauses shortened to empty or to a unit, repeated literals, clauses after the contradiction); the input IDs, the reservation, and the panics (DRAT and LRAT together, `set_lrat` after a clause, revival). Tampered proofs (each hint removed in turn, the conflict clause moved first) are rejected, also by `lrat-check` when a hint has two unassigned literals. Selectors, model enumeration and `minimize_core` before the refutation; no empty clause for an UNSAT answer caused by the assumptions. With `lrat-check` present (`LRAT_CHECK`, or `bench/drat-trim/lrat-check`), library and CLI proofs are also checked by it |
 | `tests/components.rs` | the seven non-default component combinations run through the differential, learnt-soundness, stress and DRAT checks |
 | `tests/budget.rs` | `solve_limited`: after a stop by a conflict budget, a propagation budget, a time budget or an interrupt from another thread, the solver is still `okay` with an empty model and conflict, and calling again reaches the right answer (also under assumptions); a stop writes no empty clause, and the refutation finished by later calls passes the RUP checker and drat-trim (`DRAT_TRIM`, or the copy under `bench/`); without limits the answers and statistics equal `solve_with` |
 | `tests/reset.rs` | `reset_heuristic` + `reset_phases` after a query that learnt nothing: the next search equals that of a new solver in answer, decisions, conflicts and propagations, with `Vsids` and `Vmtf`, with and without `rnd_init_act` and random decisions; without the reset it differs on some of the cases. Learnt clauses are kept, and a heuristic that does not override `BranchHeuristic::reset` keeps its state |
@@ -37,8 +38,8 @@ cargo clippy --all-targets -- -D warnings
 | `tests/simp.rs` | the preprocessor: on 400 random small CNFs per option set (default, `eliminate(true)`, `asymm`, `rcheck`, `grow` without limits, no elimination, constant garbage collection), the answer equals the reference DPLL's and every model satisfies the original clauses, eliminated variables included; `solve` eliminating by itself; frozen variables as assumptions over many calls equal a solver without the preprocessor and need no revival; assumptions and new clauses on eliminated variables revive them (also recursively, checked on a hand-made chain) with the same answers as without the preprocessor; a revival under a proof sink panics; `models` and `minimize_core` give the same model sets (and brute-force ones) and minimal cores, and restore the frozen state; budgets and the interrupt flag stop and resume; every UNSAT proof passes the RUP checker, and drat-trim verifies 40 library proofs (backward and `-f`) and those of `oxisat -pre --proof`; the `-pre` output lines, JSON members and option ranges |
 | `tests/edge_cases.rs`, `tests/cli.rs` | corner cases of the solver and the parser; output format and exit codes of the binary, `-time-limit`, the `-verb` levels (level 1 is the default output) and the `-stats-json` file (parsed and compared with the `c` lines) |
 
-splr is a dev-dependency only. The tests that use SATLIB files or drat-trim look for
-them under `bench/` and are skipped (with a message) when they are absent.
+splr is a dev-dependency only. The tests that use SATLIB files, drat-trim or lrat-check
+look for them under `bench/` and are skipped (with a message) when they are absent.
 
 ## External tools in `bench/`
 
@@ -52,6 +53,8 @@ committed):
 | `bench/minisat-2.2.0/simp/minisat_release` | the C++ MiniSat 2.2.0 `simp` solver (variable elimination) | in the same source tree, `make r` in `simp/` with `MROOT` set. `MINISAT_SIMP_CPP=<path>` points `compare-minisat-simp.sh` elsewhere |
 | `bench/minisat-simp-stats/minisat_simp_stats` | the same `simp` solver, printing the number of eliminated variables | a copy of `simp/Main.cc` with `printf("eliminated vars       : %d\n", S.eliminated_vars);` after each `printStats(S);`, compiled and linked with the objects of the `simp` build (`g++ -O3 -D NDEBUG -D __STDC_LIMIT_MACROS -D __STDC_FORMAT_MACROS -I<minisat> -c Main.cc`, then linked with `simp/SimpSolver.or`, `core/Solver.or`, `utils/Options.or`, `utils/System.or` and `-lz`). The search is untouched; only the line is added. `compare-minisat-simp.sh` prefers it when present |
 | `bench/drat-trim/drat-trim` | the drat-trim proof checker | clone drat-trim into `bench/drat-trim` and build it with `make` |
+| `bench/drat-trim/lrat-check` | the LRAT checker of the drat-trim repository | built by the same `make` (`lrat-check.c`); `LRAT_CHECK=<path>` points `check-lrat.sh` and `tests/lrat.rs` elsewhere |
+| `bench/lrat-check-strict/lrat-check` | `lrat-check` with one line added, so that it rejects an empty clause whose hints end without a conflict (see [below](#scriptscheck-lratsh-lrat-proofs)) | copy `lrat-check.c`, add `if (size == 0) return FAILED;` as the first statement of the `if (RATs == 0)` branch of `checkClause`, and build it with `gcc -std=c99 -O2` |
 
 ### SATLIB
 
@@ -166,6 +169,62 @@ answers and equal conflict / decision / propagation counts, and, if UNSAT, requi
 drat-trim to print `s VERIFIED`. Results go to `bench/drat/<set>.tsv`; the summary
 reports the VERIFIED count, solve times with and without a proof, drat-trim time and
 proof sizes. `-j N` runs N instances in parallel.
+
+### `scripts/check-lrat.sh`: LRAT proofs
+
+```bash
+scripts/check-lrat.sh bench/satlib/uuf50-218 -j 8
+scripts/check-lrat.sh bench/satlib/uuf100-430 --binary -pre
+LRAT_CHECK=bench/lrat-check-strict/lrat-check scripts/check-lrat.sh bench/satlib/aim
+```
+
+As `check-drat.sh`, with `--lrat` and `lrat-check`: for every instance, solve without a
+proof, solve again with `--lrat`, require equal answers and conflict / decision /
+propagation counts, and, if UNSAT, require `lrat-check <cnf> <proof>` to print
+`c VERIFIED` and exit 0. `lrat-check` reads the text format only, so a binary proof
+(`--binary`) is first decoded to text by a small Perl decoder in the script. The checker
+gets the instance file itself (SATLIB's `%` trailer removed): the input clause IDs are
+the positions of its clauses. Results go to `bench/lrat/<set>.tsv`.
+
+**A weakness of `lrat-check`.** It accepts a step whose hints end without a conflict
+when the negation of the step's first literal has never occurred in a clause (a RAT step
+with no clause to resolve with). This is what lets the selector clauses through, and it
+is sound for a non-empty clause; but it also applies to the empty clause, which has no
+first literal, so `lrat-check` accepts an empty clause whose hints end without a
+conflict: a proof made of the single line `n+1 0 0` "verifies" any CNF of `n` clauses.
+A `c VERIFIED` from it is therefore not enough on its own. The checker of
+`tests/common/lrat.rs` rejects such a step, and `bench/lrat-check-strict/lrat-check`
+(the one-line patch in the table above) does too; every proof below was checked with
+both the original and the patched `lrat-check`.
+
+Results with the default options and with `-pre` (all SATLIB sets with UNSAT instances;
+the SAT sets ais, blocksworld, logistics and flat200-479 were run as well, with equal
+counts and no proof to check). Every row: no solver failure, no mismatch of answer or
+counts between the runs with and without the proof, 0 `lrat-check` warnings, and the
+same VERIFIED counts with the patched checker (text, default and `-pre`):
+
+| set | options | VERIFIED (text) | VERIFIED (binary) | solve time with / without LRAT (text) | mean proof size text / binary | `lrat-check` time (total, text) |
+|---|---|---|---|---|---|---|
+| uuf50-218 | — | 1000/1000 | 1000/1000 | 1.10 | 4.3 KiB / 2.1 KiB | 8.6 s |
+| uuf50-218 | `-pre` | 1000/1000 | 1000/1000 | 1.06 | 4.4 KiB / 2.1 KiB | 8.2 s |
+| uuf100-430 | — | 1000/1000 | 1000/1000 | 1.14 | 44.2 KiB / 21.7 KiB | 8.8 s |
+| uuf100-430 | `-pre` | 1000/1000 | 1000/1000 | 1.13 | 44.2 KiB / 21.7 KiB | 8.9 s |
+| uuf250-1065 | — | 100/100 | 100/100 | 1.25 | 82.3 MiB / 38.3 MiB | 134.0 s |
+| uuf250-1065 | `-pre` | 100/100 | 100/100 | 1.26 | 78.0 MiB / 36.3 MiB | 121.5 s |
+| aim (24 UNSAT) | — | 24/24 | 24/24 | 1.07 | 4.2 KiB / 2.0 KiB | 0.2 s |
+| aim (24 UNSAT) | `-pre` | 24/24 | 24/24 | 1.09 | 5.8 KiB / 2.7 KiB | 0.2 s |
+
+`-pre -asymm` (text) verifies on the same counts: 1000/1000, 1000/1000, 100/100 and
+24/24. The solve times are sums over the instances run 12 at a time, so they include
+contention; the processes share the disk, which the uuf250-1065 proofs (up to 211 MiB
+each in text) load.
+
+**Without LRAT the search is unchanged and as fast.** With the LRAT code in, but no
+proof, `scripts/compare-minisat.sh` still gives identical conflict, decision and
+propagation counts on all 5,387 instances of the 12 sets. Against the binary of the
+previous commit, run alternately instance by instance on one otherwise idle machine,
+the total wall time ratio (new / old) is 0.999 on uf250-1065 (100 instances) and 1.010
+on the first 34 instances of uuf250-1065, with identical conflict counts.
 
 ### `scripts/compare-components.sh`: other component combinations
 

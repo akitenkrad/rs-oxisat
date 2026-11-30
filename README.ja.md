@@ -2,7 +2,7 @@
 
 [English](README.md) | **日本語**
 
-oxisat は，CDCL SAT ソルバー [MiniSat 2.2](http://minisat.se/) を純粋な Rust に移植した非公式の実装で，学習と研究のために書かれています．MiniSat の作者とは関係ありません．既定の構成では C++ 版 MiniSat 2.2.0 とまったく同じ探索を行い，確認した SATLIB のすべてのインスタンスで，衝突・決定・伝播の回数が一致します．充足不能の DRAT 証明を出力でき，証明は drat-trim で検証できます．決定ヒューリスティック（VSIDS / VMTF），リスタート方針（Luby / Glucose），学習節の削減（activity / LBD）は型パラメータとして差し替えられます．MiniSat の `simp` の前処理（変数消去）も選んで使えます（`-pre`）．使ったときの回数は C++ 版 MiniSat の `simp` のバイナリと一致します．C/C++ のコードやバインディングは使っておらず，ライブラリは依存クレートを持ちません．
+oxisat は，CDCL SAT ソルバー [MiniSat 2.2](http://minisat.se/) を純粋な Rust に移植した非公式の実装で，学習と研究のために書かれています．MiniSat の作者とは関係ありません．既定の構成では C++ 版 MiniSat 2.2.0 とまったく同じ探索を行い，確認した SATLIB のすべてのインスタンスで，衝突・決定・伝播の回数が一致します．充足不能の DRAT 証明を出力でき，証明は drat-trim で検証できます．導いた節ごとにヒントを付けた LRAT 証明も出力でき，こちらは lrat-check で検証できます．決定ヒューリスティック（VSIDS / VMTF），リスタート方針（Luby / Glucose），学習節の削減（activity / LBD）は型パラメータとして差し替えられます．MiniSat の `simp` の前処理（変数消去）も選んで使えます（`-pre`）．使ったときの回数は C++ 版 MiniSat の `simp` のバイナリと一致します．C/C++ のコードやバインディングは使っておらず，ライブラリは依存クレートを持ちません．
 
 ## インストールとクイックスタート
 
@@ -16,6 +16,7 @@ target/release/oxisat file.cnf          # or: target/release/oxisat < file.cnf
 ```text
   --proof <path>, --proof=<path>  write a DRAT proof to <path>
   --proof-format text|binary      DRAT format (default: text)
+  --lrat <path>, --lrat=<path>    write an LRAT proof to <path> (not with --proof)
   -branch=vsids|vmtf           decision heuristic (default: vsids)
   -restart=luby|glucose        restart policy (default: luby)
   -reduce=activity|lbd         learnt-clause reduction (default: activity)
@@ -39,7 +40,7 @@ assert_eq!(s.solve(), SolveResult::Sat);
 - [ライブラリ](docs/library.ja.md): `Solver`，`SolverOptions`，前処理（変数消去），仮定，予算つき解法（衝突・伝播・時間）とヒューリスティックの初期化，確定した値，選択変数，極小コアとモデルの列挙，証明，進捗表示，コンポーネントの選び方
 - [アーキテクチャ](docs/architecture.ja.md): モジュール構成，節アリーナ，監視リテラル，コンポーネントの呼び出し点，unsafe コード
 - [コンポーネント](docs/components.ja.md): 3 つのトレイト，その実装と比較
-- [検証](docs/verification.ja.md): テスト，C++ 版 MiniSat との一致，DRAT の検査
+- [検証](docs/verification.ja.md): テスト，C++ 版 MiniSat との一致，DRAT と LRAT の検査
 - [ベンチマーク](docs/benchmarks.ja.md): 再実装の各段階の計測結果
 
 ## ライセンス

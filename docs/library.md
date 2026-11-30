@@ -3,8 +3,8 @@
 # Library
 
 The crate `oxisat` (library name `oxisat`) exposes the solver, its options and
-statistics, the DIMACS parser, the model checker, DRAT proof output and the swappable
-components. It has no dependencies.
+statistics, the DIMACS parser, the model checker, DRAT and LRAT proof output and the
+swappable components. It has no dependencies.
 
 ```toml
 [dependencies]
@@ -55,6 +55,7 @@ The main methods of `Solver`:
 | `model()` | the assignment from the last successful `solve` or `solve_with`, indexed by variable (with the preprocessor, the eliminated variables included) |
 | `stats()` | `Stats`: decisions, random decisions, propagations, conflicts, learnt clauses and literals, restarts, reductions, removed learnts, garbage collections (accumulated across `solve` calls); `Stats::to_json()` writes them as JSON |
 | `set_progress(sink)` | progress reports during the search, as MiniSat's table at `-verb=1`. See [Progress reports](#progress-reports) |
+| `set_proof(sink)`, `set_lrat(sink, n)` | a DRAT proof, or an LRAT proof (not both). See [DRAT proofs](#drat-proofs) and [LRAT proofs](#lrat-proofs) |
 | `okay()` | `false` once the solver is in an UNSAT state |
 | `num_vars()`, `num_clauses()`, `num_learnts()`, `learnt_clauses()` | sizes and the learnt clauses |
 
@@ -417,10 +418,15 @@ enumerates every variable, so it revives every eliminated one.
 
 **Proofs.** With a proof sink, every resolvent and every strengthened clause is written
 as a lemma (it is RUP), and every clause removed by elimination or subsumption as a
-deletion; for an eliminated variable the resolvents come first, then the deletions. A
-revival cannot be justified in DRAT, so **reviving panics when a proof sink is set**
-(the message says so): freeze every variable that will appear in later clauses,
-assumptions or projections before eliminating.
+deletion; for an eliminated variable the resolvents come first, then the deletions. In
+an LRAT proof the hints of a resolvent are the units of its literals false at level 0
+and its two antecedents; those of a clause strengthened by self-subsuming resolution
+are the subsuming clause (or the unit of the level-0 literal) and the clause itself; and
+those of a clause shortened by asymmetric branching are the propagation chain that
+refuted the rest of the clause. A revival cannot be justified in the proof, so
+**reviving panics when a proof sink is set, DRAT or LRAT** (the message says so): freeze
+every variable that will appear in later clauses, assumptions or projections before
+eliminating.
 
 **Values fixed at level 0.** `fixed_value` is `None` for an eliminated variable. Learnt
 clauses that contain a variable are kept when it is eliminated (as in MiniSat), so in an
@@ -455,7 +461,9 @@ slice of the trail) then lists that literal, which is implied by the clause set.
 | `solve_with(&a)` with the preprocessor | `SimpSolver::solve(assumps)` | assumptions frozen for the call (`extra_frozen`) |
 | `model()` with the preprocessor | `model` after `extendModel` | |
 | `simp_stats()` | `eliminated_vars`, `merges`, `asymm_lits` | extension (as a struct) |
-| revival of eliminated variables | — (asserts) | extension; panics under a proof sink |
+| revival of eliminated variables | — (asserts) | extension; panics under a proof sink (DRAT or LRAT) |
+| `set_proof(sink)` | the DRUP patch of MiniSat 2.2 (not in the release) | DRAT, text or binary |
+| `set_lrat(sink, n)` | — | extension: LRAT, text or binary |
 
 ### From a DIMACS file
 
@@ -592,6 +600,76 @@ keeps its first I/O error and returns it from `flush`, so an I/O problem never c
 the search. The search and its statistics are the same with or without a proof.
 `has_proof()` tells whether a sink is set; `take_proof()` removes it without flushing.
 To collect a proof in memory, implement `ProofSink` yourself.
+
+## LRAT proofs
+
+An `LratSink` set with `Solver::set_lrat(sink, num_input_clauses)` receives an LRAT proof
+instead: every clause has an ID, and every clause the solver derives comes with the IDs
+of the clauses ("hints") that make it follow by unit propagation, in order, the last one
+conflicting. A checker such as `lrat-check` (in the drat-trim repository) then only
+replays the hints. `LratWriter` writes the text format (`id lits 0 hints 0`, and
+`id d ids 0` for deletions) or the binary one (`a` / `d` records with varints, as in
+drat-trim and CaDiCaL):
+
+```rust
+use std::fs::File;
+use oxisat::{LratFormat, LratWriter, SolveResult, Solver};
+
+let mut s = Solver::new();
+let (a, b) = (s.new_var(), s.new_var());
+let clauses = [[a.pos_lit(), b.pos_lit()], [a.pos_lit(), b.neg_lit()], [a.neg_lit(), b.pos_lit()], [a.neg_lit(), b.neg_lit()]];
+// Before the first clause; the input clauses take the IDs 1..=4.
+s.set_lrat(Box::new(LratWriter::new(File::create("out.lrat")?, LratFormat::Text)), clauses.len() as u64);
+for c in &clauses {
+    s.add_clause(c);
+}
+assert_eq!(s.solve(), SolveResult::Unsat);
+s.flush_lrat()?; // reports the first write error, if any
+drop(s.take_lrat()); // closes the file
+```
+
+**Clause IDs.** The clauses given to `add_clause` are numbered 1, 2, … in the order of
+the calls. Every call takes a number, also for a clause the solver drops (a tautology, a
+clause satisfied at level 0, a clause added after the solver became UNSAT), so the IDs
+are the positions of the clauses in a DIMACS file loaded in order, and the checker is
+given that file as it is. The derived clauses are numbered from `num_input_clauses + 1`,
+in the order they are written; `num_input_clauses` must cover every clause that will be
+added (more is allowed). Adding more input clauses than that panics.
+
+**What is written.**
+
+| step | hints |
+|---|---|
+| a learnt clause | the units of the level-0 literals it needs, the reasons of the literals resolved away (by conflict analysis and by minimisation, in any `ccmin_mode`) in trail order, then the conflict clause |
+| a unit clause for each literal assigned at decision level 0 (written as it is assigned) | the units of its reason's other literals, then the reason |
+| an input clause shortened by level-0 values or with a repeated literal | the units of the removed literals, then the original clause (which is then deleted) |
+| a resolvent, a strengthened clause (preprocessor) | see [Preprocessing](#preprocessing-variable-elimination) |
+| a clause of `add_clause_with_selector`, `release_selector` (and so `models`) | none: a RAT step on `¬s`, which no clause contradicts since no clause contains `s` |
+| the empty clause | the units of the conflict clause's literals, then the conflict clause |
+
+Removed clauses (by `reduce_db`, `simplify`, the preprocessor) are deleted by ID; the
+writer merges consecutive deletions into one line. An UNSAT answer caused by the
+assumptions writes no empty clause, as with DRAT.
+
+`lrat-check` accepts a step without hints when the negation of its first literal has
+never occurred in a clause, which is the case for the selector clauses; it was checked
+on proofs written after `models`, `minimize_core` and selector clauses
+(`tests/lrat.rs`).
+
+**Rules.**
+
+- DRAT and LRAT cannot be combined: `set_lrat` panics if a DRAT sink is set, and
+  `set_proof` panics if an LRAT sink is set.
+- `set_lrat` must be called before the first `add_clause` (variables may exist).
+- Reviving an eliminated variable panics, as with DRAT.
+- The search and its statistics are the same with and without LRAT. With LRAT, every
+  clause carries its ID in two extra arena words (left out of the garbage-collection
+  accounting, so collections happen at the same points); without it nothing is
+  stored.
+
+`has_lrat()`, `flush_lrat()` and `take_lrat()` mirror the DRAT methods. To collect a
+proof in memory, implement `LratSink` (`add(id, lits, hints)`, `delete(last_id, ids)`,
+`flush`).
 
 ## Progress reports
 
