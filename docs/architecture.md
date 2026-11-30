@@ -97,11 +97,18 @@ walks the trail back through the reasons to the assumptions responsible and buil
 `conflict`. Without assumptions this is a single comparison, so the default search is
 unchanged.
 
+`solve_limited` runs the same loops with the resource limits on (MiniSat's
+`withinBudget`): next to the restart check, and again after `search` returns for a
+restart, the conflict and propagation counts are compared with the limits of this call
+and the interrupt flag is read; if one is reached the search returns undecided at level
+0. `solve` and `solve_with` use a copy of the loops compiled without the check (a const
+generic parameter), so the default search is unchanged in both counts and code.
+
 The three component traits are called at fixed points of this loop:
 
 | trait | called from |
 |---|---|
-| `BranchHeuristic` | `new_var` (a variable is created), `analyze` (bump each variable met), `search` (after each conflict), `cancel_until` (each unassigned variable), `pick_branch_lit` (the next decision), `simplify` (rebuild after level-0 simplification) |
+| `BranchHeuristic` | `new_var` (a variable is created), `analyze` (bump each variable met), `search` (after each conflict), `cancel_until` (each unassigned variable), `pick_branch_lit` (the next decision), `simplify` (rebuild after level-0 simplification), `reset_heuristic` (back to the state of a new solver) |
 | `RestartPolicy` | `solve` (start of `solve`, before each `search`, after a restart), `search` (each conflict, and the restart check after each conflict-free propagation) |
 | `ReductionPolicy` | `solve` (start), `search` (each learnt clause stored, each conflict, the reduction check before each decision), `analyze` (a learnt clause takes part in analysis), `reduce_db` (ordering and removal) |
 

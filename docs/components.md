@@ -80,6 +80,7 @@ itself: `reduce_db` asks the policy which clauses to remove and removes them thr
 | `unassign(v, &decision)` | `Solver::cancel_until` | a variable is unassigned (trail order, last first) |
 | `pick(PickContext)` | `Solver::pick_branch_lit` | the next decision variable; `None` if every decision variable is assigned |
 | `rebuild(&assigns, &decision)` | `Solver::simplify` | after satisfied clauses are removed at level 0 (MiniSat's `rebuildOrderHeap`) |
+| `reset(&assigns, &decision, &mut seed)` | `Solver::reset_heuristic` | the user asks to forget the scores, at level 0: return to the state of a new solver (as `from_options`, `new_var` for every variable, then `rebuild`). Not in MiniSat. Has a default implementation that does nothing, so existing implementations keep compiling; `Vsids` and `Vmtf` override it |
 
 `PickContext` lends the heuristic the assignment, the decision flags, the random
 generator, `random_var_freq` and the `rnd_decisions` counter. The solver chooses the

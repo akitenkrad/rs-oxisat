@@ -40,6 +40,8 @@ println!("{} conflicts, {} decisions", s.stats().conflicts, s.stats().decisions)
 | `simplify()` | トップレベルの単純化（MiniSat の `simplify`）．UNSAT なら `false` |
 | `solve()` | `SolveResult::Sat` か `SolveResult::Unsat`．決定レベル 0 に戻って返るので，節を加えて再び `solve` を呼べる |
 | `solve_with(&[Lit])` | 仮定のもとで解く．仮定はこの呼び出しの間だけ成り立たせるリテラル（MiniSat の `solve(assumps)`）．`solve()` は `solve_with(&[])` と同じ |
+| `solve_limited(&[Lit])` | 衝突数の予算・伝播数の予算・中断フラグのもとでの `solve_with`．制限で止まったら `None`（MiniSat の `solveLimited`）．[予算つきで解く](#予算つきで解く) を参照 |
+| `reset_heuristic()`，`reset_phases()` | 学習節を残したまま，決定ヒューリスティックのスコア，または保存した位相を忘れる（MiniSat には無い）．[独立な問い合わせ](#1-つのソルバーに独立な問い合わせを投げる) を参照 |
 | `conflict()` | `solve_with` が仮定のせいで UNSAT を返した後，節集合から導かれる «仮定の否定» からなる節（MiniSat の `conflict`）．それ以外では空 |
 | `model()` | 最後に成功した `solve` または `solve_with` の割り当て．変数で添字づけされる |
 | `stats()` | `Stats`: 決定，ランダムな決定，伝播，衝突，学習節とそのリテラル，リスタート，削減，削除した学習節，ガベージコレクションの回数（`solve` の呼び出しをまたいで累積する） |
@@ -61,6 +63,106 @@ assert_eq!(s.conflict().len(), 2); // ¬a ∨ b．c は要らない
 assert!(s.okay());
 assert_eq!(s.solve_with(&[a.pos_lit()]), SolveResult::Sat); // モデルでは b が真
 ```
+
+### 1 つのソルバーに独立な問い合わせを投げる
+
+MiniSat と同じく，ソルバーは `solve`／`solve_with` の呼び出しをまたいで状態を引き継ぎます．学習節，決定ヒューリスティックのスコア（VSIDS の活性度とその増分），保存した位相（位相保存），節の活性度，乱数生成器です．関連する問い合わせを続けるときは，たいていこれが役に立ちます．しかし *独立な* 問い合わせ（同じ節集合に，互いに関係のない仮定を何度も与える）を続けると，ひどく裏目に出ることがあります．前の問い合わせが残した活性度が次の問い合わせの探索を引っ張り，答えが UNSAT の問い合わせが，新しいソルバーより桁違いに多くの衝突を要することがあります．これは移植の誤りではなく MiniSat の設計に由来する性質で，C++ の MiniSat 2.2 もこのような問い合わせの列で衝突・決定・伝播の回数がまったく同じになります．
+
+対処は 2 つです．
+
+- 問い合わせのたびに，その前に `reset_heuristic()` を呼ぶ．学習節と保存した位相は残り，スコアだけを忘れます．次の探索を新しいソルバーとまったく同じにしたいときに限り，`reset_phases()` も呼びます．
+- 問い合わせごとに新しいソルバーを作る．
+
+この種の負荷の一例（1 つの仮定を与える問い合わせ 5〜12 回からなる列が 31 本．各呼び出しは 100 万衝突で打ち切り）では，ソルバーをそのまま使い回すと衝突は合計 1,080 万回で，10 万衝突を超える問い合わせを含む列が 14 本ありました．呼び出しのたびに活性度を戻すと合計 140 万回，そのような列は 2 本で，問い合わせごとに新しいソルバーを作った場合（140 万回，2 本）と同じ水準です．学習節を捨てる方法はかえって悪化しました（1,350 万回）．活性度に加えて保存した位相も戻す方法も悪化しました（200 万回）．新しいソルバーでも，このような問い合わせには裾の重さがあり，ごく一部は数十万回の衝突を要します．`solve_limited` で呼び出しに上限を設ければ，解き直す（例えば `reset_heuristic()` の後に）か，諦めることができます．
+
+```rust
+use oxisat::{Lit, SolveResult, Solver};
+
+fn independent_queries(s: &mut Solver, queries: &[Lit]) -> Vec<SolveResult> {
+    queries
+        .iter()
+        .map(|&q| {
+            s.reset_heuristic(); // 新しいソルバーと同じに．ただし学習節は残す
+            s.solve_with(&[q])
+        })
+        .collect()
+}
+```
+
+`reset_heuristic()` は決定ヒューリスティックを新しいソルバーと同じ状態に戻します（`BranchHeuristic::reset`）．`Vsids` では活性度をすべて 0（`rnd_init_act` のときは新しいソルバーと同じ乱数の初期値）に，増分を 1 に戻し，ヒープを作り直します．`Vmtf` ではキューを変数を作った順に戻します．その前に乱数生成器を `random_seed` で初期化し直すので，乱数による初期の活性度とランダムな決定も新しいソルバーと同じになります．`reset_phases()` は保存した位相をすべて MiniSat の初期値（負）に戻します．どちらも学習節・節の活性度・統計には触れません．両方を呼び，学習節が無ければ，節が同じ状態にある限り，次の探索は新しいソルバーと同じ（決定と衝突が一致する）になります．ただし，それまでの伝播はたどった節のリテラルと監視の順序を入れ替えるので，含意を見つける順序が変わることがあります．どちらも探索と探索の間（決定レベル 0）で呼びます．外から呼ぶ限り常にそうなっています．
+
+### 予算つきで解く
+
+`solve_limited(&assumptions)` は，次の 3 つの制限のもとでの `solve_with` です．どれも既定では無効です．
+
+| メソッド | 意味 | MiniSat |
+|---|---|---|
+| `set_conflict_budget(Option<u64>)` | `solve_limited` の 1 回の呼び出しで使ってよい衝突数．`None` は無制限 | `setConfBudget` |
+| `set_propagation_budget(Option<u64>)` | 1 回の呼び出しで使ってよい伝播数（`Stats::propagations` の数え方） | `setPropBudget` |
+| `budget_off()` | 両方の予算を `None` にする | `budgetOff` |
+| `conflict_budget()`，`propagation_budget()` | 現在の予算 | |
+| `interrupt_handle()` | `InterruptHandle`（`Clone + Send + Sync`）．その `interrupt()` で別のスレッドから探索を止める | `interrupt`（`asynch_interrupt`） |
+| `clear_interrupt()`，`InterruptHandle::clear()` | フラグを下ろす | `clearInterrupt` |
+| `solve_limited(&[Lit])` | `Some(Sat)`，`Some(Unsat)`，制限に達したら `None` | `solveLimited`（`l_Undef`） |
+
+予算は **`solve_limited` の各呼び出しの開始時点から** 数えます．どの呼び出しも予算をまるごと使え，止まった探索はもう一度呼ぶだけで続けられます．MiniSat の `setConfBudget(x)` は呼ばれた時点の `conflicts + x` を記録するので，次に設定し直すまで，その後の呼び出しが予算を共有します．各呼び出しの直前に予算を設定する（ふつうの使い方）なら両者は一致します．制限は MiniSat と同じ箇所，つまり各決定の前と各リスタートの後で確かめるので，連続して起きた数回の衝突の分だけ，衝突数の予算を超えることがあります．
+
+`None` が返った後，ソルバーは決定レベル 0 に戻っており，`okay()` のままです．`model()` と `conflict()` は空で，証明に空節は書きません．学習節・活性度・保存した位相は残り，`stats()` には止まるまでの仕事が含まれます．次の呼び出しはその状態から続けます．ただし，どの呼び出しとも同じく，予算・リスタートの列・学習節の上限は新しくなります．予算がなくフラグが下りていれば，`solve_limited` は `solve_with` とまったく同じに探索し，統計も一致します．
+
+`solve()` と `solve_with()` は必ず答えを出します．予算もフラグも見ず，そのまま残します（MiniSat の `solve` は最初に `budgetOff()` を呼びます）．中断フラグは，MiniSat と同じく下ろすまで上がったままなので，その間 `solve_limited` はすぐに `None` を返します．ソルバーを複製すると，複製は自分専用のフラグを持ちます．
+
+時間の上限は，フラグを上げるスレッドで作れます．
+
+```rust
+use std::time::Duration;
+use oxisat::{SolveResult, Solver};
+
+fn solve_with_timeout(s: &mut Solver, timeout: Duration) -> Option<SolveResult> {
+    let handle = s.interrupt_handle();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let timer = std::thread::spawn(move || {
+        if done_rx.recv_timeout(timeout).is_err() {
+            handle.interrupt(); // 時間切れ
+        }
+    });
+    let result = s.solve_limited(&[]);
+    let _ = done_tx.send(()); // まだ待っていればタイマーを止める
+    timer.join().unwrap();
+    s.clear_interrupt();
+    result
+}
+```
+
+重い問い合わせを，ヒューリスティックを戻して何度か解き直し，それでも駄目なら諦める例です．
+
+```rust
+use oxisat::{Lit, SolveResult, Solver};
+
+fn query(s: &mut Solver, q: Lit) -> Option<SolveResult> {
+    s.set_conflict_budget(Some(100_000));
+    for _ in 0..3 {
+        s.reset_heuristic();
+        if let Some(r) = s.solve_limited(&[q]) {
+            return Some(r);
+        }
+    }
+    None
+}
+```
+
+### インクリメンタルな API と MiniSat との対応
+
+| oxisat | MiniSat 2.2 | |
+|---|---|---|
+| `solve()`，`solve_with(&a)` | `solve()`，`solve(assumps)` | 探索は同じ．oxisat は予算を消さない |
+| `solve_limited(&a)` | `solveLimited(assumps)` | `l_Undef` は `None` |
+| `set_conflict_budget(Some(x))` | `setConfBudget(x)` | oxisat は呼び出しごと，MiniSat は設定した時点から |
+| `set_propagation_budget(Some(x))` | `setPropBudget(x)` | 同上 |
+| `budget_off()` | `budgetOff()` | |
+| `interrupt_handle().interrupt()`，`clear_interrupt()` | `interrupt()`，`clearInterrupt()` | |
+| `conflict()` | `conflict` | |
+| `reset_heuristic()` | — | 拡張 |
+| `reset_phases()` | — | 拡張 |
 
 ### DIMACS ファイルから
 

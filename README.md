@@ -45,7 +45,7 @@ assert_eq!(s.solve(), SolveResult::Sat);
 ## Documentation
 
 - [Command line](docs/cli.md): every option, output lines and exit codes
-- [Library](docs/library.md): `Solver`, `SolverOptions`, proofs, choosing components
+- [Library](docs/library.md): `Solver`, `SolverOptions`, assumptions, limited solving and heuristic reset, proofs, choosing components
 - [Architecture](docs/architecture.md): modules, clause arena, watches, component hooks, unsafe code
 - [Components](docs/components.md): the three traits, their implementations and a comparison
 - [Verification](docs/verification.md): tests, exactness against C++ MiniSat, DRAT checking

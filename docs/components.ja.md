@@ -59,6 +59,7 @@ let mut vmtf = Solver::<Vmtf, Glucose, LbdReduction>::with_components(SolverOpti
 | `unassign(v, &decision)` | `Solver::cancel_until` | 変数の割り当てが外されたとき（トレイル順，最後のものから） |
 | `pick(PickContext)` | `Solver::pick_branch_lit` | 次の決定変数．すべての決定変数が割り当て済みなら `None` |
 | `rebuild(&assigns, &decision)` | `Solver::simplify` | レベル 0 で充足された節が削除された後（MiniSat の `rebuildOrderHeap`） |
+| `reset(&assigns, &decision, &mut seed)` | `Solver::reset_heuristic` | 利用者がスコアを忘れるよう求めたとき（レベル 0）．新しいソルバーの状態（`from_options` の後，すべての変数に `new_var`，続けて `rebuild`）に戻す．MiniSat には無い．何もしない既定の実装があるので，既存の実装はそのままコンパイルできる．`Vsids` と `Vmtf` は上書きしている |
 
 `PickContext` はヒューリスティックに，割り当て，決定フラグ，乱数生成器，`random_var_freq`，`rnd_decisions` カウンタを貸し出します．極性は `pick` が返った後にソルバが選びます（保存された位相，または `rnd_pol` のときは `drand`）．そのため `Vsids` では `drand` の呼び出しは MiniSat と同じ順序になります．`pick` ごとに 1 回，ランダムな選択を試すときに `irand` の中でもう 1 回，そして極性のために 1 回です．`rnd_init_act` は `new_var` で同じ生成器から乱数を引きます．
 

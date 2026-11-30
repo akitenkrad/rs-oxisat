@@ -36,7 +36,7 @@ assert_eq!(s.solve(), SolveResult::Sat);
 ## ドキュメント
 
 - [コマンドライン](docs/cli.ja.md): すべてのオプション，出力行，終了コード
-- [ライブラリ](docs/library.ja.md): `Solver`，`SolverOptions`，証明，コンポーネントの選び方
+- [ライブラリ](docs/library.ja.md): `Solver`，`SolverOptions`，仮定，予算つき解法とヒューリスティックの初期化，証明，コンポーネントの選び方
 - [アーキテクチャ](docs/architecture.ja.md): モジュール構成，節アリーナ，監視リテラル，コンポーネントの呼び出し点，unsafe コード
 - [コンポーネント](docs/components.ja.md): 3 つのトレイト，その実装と比較
 - [検証](docs/verification.ja.md): テスト，C++ 版 MiniSat との一致，DRAT の検査

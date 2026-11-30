@@ -14,6 +14,12 @@
 //! propagation counts equal those of the C++ MiniSat 2.2.0 core solver on every
 //! instance (see `docs/benchmarks.md`).
 //!
+//! Incremental use follows MiniSat: [`Solver::solve_with`] solves under
+//! assumptions, and [`Solver::solve_limited`] under a conflict or propagation
+//! budget or an interrupt flag ([`InterruptHandle`]). Two extensions not in
+//! MiniSat, [`Solver::reset_heuristic`] and [`Solver::reset_phases`], return the
+//! branching state to that of a new solver between independent queries.
+//!
 //! DRAT proofs of unsatisfiability ([`proof`]): with [`Solver::set_proof`] the
 //! solver writes every learnt clause, every clause deletion, every clause
 //! shortened at level 0 and the final empty clause, in the textual or binary
@@ -60,5 +66,5 @@ pub use dimacs::{Cnf, ParseError, ParseErrorKind, ParseWarning};
 pub use proof::{DratFormat, DratWriter, ProofSink};
 pub use reduction::{ActivityReduction, LbdReduction, ReductionPolicy};
 pub use restart::{Glucose, Luby, RestartPolicy};
-pub use solver::{SolveResult, Solver, SolverOptions, Stats};
+pub use solver::{InterruptHandle, SolveResult, Solver, SolverOptions, Stats};
 pub use types::{LBool, Lit, Var};

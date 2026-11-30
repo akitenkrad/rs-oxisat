@@ -18,7 +18,7 @@ solves it and prints the result in SAT-competition format. Build it with
 usage: oxisat [OPTIONS] [FILE]
 
 Reads a DIMACS CNF from FILE, or stdin if absent.
-Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 1 = error.
+Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 0 = UNKNOWN (budget used up), 1 = error.
 
 Proof output:
   --proof <path>, --proof=<path>  write a DRAT proof to <path>
@@ -45,6 +45,10 @@ Components (defaults are MiniSat 2.2's):
   -glucose-r=<double> (0, inf) glucose blocking factor R (default: 1.4)
   -reduce-first=<int32> [1, imax] lbd: conflicts before the first reduction (default: 2000)
   -reduce-inc=<int32> [0, imax]   lbd: interval growth in conflicts (default: 300)
+
+Limits (not in MiniSat's main; prints s UNKNOWN when one is reached):
+  -conf-budget=<int64> [0, imax] stop after about this many conflicts (default: none)
+  -prop-budget=<int64> [0, imax] stop after about this many propagations (default: none)
 ```
 
 ## Input
@@ -104,6 +108,17 @@ Constants of the non-default components:
 The default components ignore these constants. Each of the eight combinations is a
 separately compiled (monomorphised) solver.
 
+## Limits
+
+`-conf-budget=<n>` and `-prop-budget=<n>` stop the search after about `n` conflicts or
+`n` propagations (the library's `solve_limited` with `set_conflict_budget` /
+`set_propagation_budget`; see [library.md](library.md#limited-solving)). The limits are
+checked before each decision, so the search may overshoot a conflict budget by a few
+conflicts. When a limit is reached the statistics are printed as usual, followed by
+`s UNKNOWN`, and the exit code is 0, as MiniSat's `main` does for an indeterminate
+answer. MiniSat's `main` has no such options (it has `-cpu-lim` and `-mem-lim`).
+Without them the search is the plain `solve`, unchanged.
+
 ## Proof options
 
 `--proof <path>` (or `--proof=<path>`) writes a DRAT proof to `<path>`, in the format
@@ -157,6 +172,7 @@ v -1 2 -3 0
 | `c gcs` | garbage collections of the clause arena |
 | `s SATISFIABLE` + `v ... 0` | a model, in lines of about 80 characters, ending with `0` |
 | `s UNSATISFIABLE` | no model exists |
+| `s UNKNOWN` | a limit (`-conf-budget`, `-prop-budget`) was reached first |
 
 Every model is checked against the input before it is printed.
 
@@ -166,6 +182,7 @@ Every model is checked against the input before it is printed.
 |---|---|
 | 10 | SATISFIABLE |
 | 20 | UNSATISFIABLE |
+| 0 | UNKNOWN: a limit was reached |
 | 1 | error: bad option, unreadable or malformed input, or a failure to write the proof (reported after the answer) |
 
 `-h` / `--help` exits with 0.

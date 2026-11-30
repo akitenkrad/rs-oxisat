@@ -15,6 +15,7 @@
 //! | [`BranchHeuristic::unassign`] | `Solver::cancel_until` | a variable is unassigned by backtracking (trail order, last first) |
 //! | [`BranchHeuristic::pick`] | `Solver::pick_branch_lit` | the next decision variable is needed |
 //! | [`BranchHeuristic::rebuild`] | `Solver::simplify` | the top-level assignment grew; the order structure may be rebuilt |
+//! | [`BranchHeuristic::reset`] | `Solver::reset_heuristic` | the user asks to forget the scores (at level 0; not in MiniSat) |
 //!
 //! The polarity is chosen by the solver after `pick` returns (saved phase, or a
 //! random one with `rnd_pol`), so the calls to [`drand`] happen in MiniSat's order
@@ -70,6 +71,21 @@ pub trait BranchHeuristic: Clone + Debug {
     /// Called by `simplify` at level 0 after satisfied clauses were removed
     /// (MiniSat's `rebuildOrderHeap`). Variables assigned now stay assigned for good.
     fn rebuild(&mut self, assigns: &[LBool], decision: &[bool]);
+
+    /// Called by [`Solver::reset_heuristic`](crate::Solver::reset_heuristic) at
+    /// decision level 0: put the heuristic back into the state of a new solver
+    /// with the same variables, as if it had been created with `from_options`,
+    /// been given `new_var` for every variable in order (drawing from `seed` as
+    /// `new_var` does) and then `rebuild(assigns, decision)`. `assigns` is the
+    /// level-0 assignment; `seed` has just been reseeded with
+    /// [`SolverOptions::random_seed`].
+    ///
+    /// The default implementation does nothing: a heuristic that does not
+    /// override it keeps its state, and `reset_heuristic` only reseeds the random
+    /// generator. Added after the trait was published, hence the default.
+    fn reset(&mut self, assigns: &[LBool], decision: &[bool], seed: &mut f64) {
+        let _ = (assigns, decision, seed);
+    }
 }
 
 /// MiniSat 2.2's VSIDS: an activity per variable, bumped by `var_inc`, which grows
@@ -190,6 +206,17 @@ impl BranchHeuristic for Vsids {
             .filter(|&v| decision[v.index()] && assigns[v.index()].is_undef())
             .collect();
         self.order_heap.build(&self.activity, &vs);
+    }
+
+    /// Every activity back to its value in a new solver (0, or `drand(seed) *
+    /// 0.00001` per variable in index order with `rnd_init_act`), `var_inc` back
+    /// to 1, and the heap rebuilt from the unassigned decision variables.
+    fn reset(&mut self, assigns: &[LBool], decision: &[bool], seed: &mut f64) {
+        for a in self.activity.iter_mut() {
+            *a = if self.rnd_init_act { drand(seed) * 0.00001 } else { 0.0 };
+        }
+        self.var_inc = 1.0;
+        self.rebuild(assigns, decision);
     }
 }
 
@@ -372,6 +399,26 @@ impl BranchHeuristic for Vmtf {
             }
         }
         self.search = self.last;
+    }
+
+    /// The queue back to creation order (the last variable created is the most
+    /// recent), with the stamps of a new solver; then the variables assigned at
+    /// level 0 are taken out, as `rebuild` does.
+    fn reset(&mut self, assigns: &[LBool], decision: &[bool], _seed: &mut f64) {
+        let n = self.prev.len();
+        self.first = NONE;
+        self.last = NONE;
+        self.search = NONE;
+        self.stamps = 0;
+        self.bumped.clear();
+        for v in 0..n as u32 {
+            self.linked[v as usize] = true;
+            self.enqueue(v);
+            if decision[v as usize] {
+                self.search = v;
+            }
+        }
+        self.rebuild(assigns, decision);
     }
 }
 

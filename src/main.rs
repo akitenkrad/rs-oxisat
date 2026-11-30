@@ -12,14 +12,21 @@
 //! `-reduce-first` and `-reduce-inc`. Each of the eight combinations is a separate
 //! monomorphised `Solver<B, R, D>`, chosen by a `match` in `run`.
 //!
+//! A search can be limited with `-conf-budget=<n>` and `-prop-budget=<n>` (no
+//! limit by default): the solver stops after about that many conflicts or
+//! propagations (`Solver::solve_limited`), prints `s UNKNOWN` and exits with 0,
+//! as MiniSat's `main` does for an indeterminate answer. Without them the solver
+//! runs `Solver::solve`, as before.
+//!
 //! A DRAT proof is written with `--proof <path>` (or `--proof=<path>`), in the
 //! format given by `--proof-format text|binary` (default `text`). These two
 //! options use a double dash, so they cannot clash with MiniSat's single-dash
 //! options; they may appear anywhere on the command line. The proof is also
 //! written (and closed) when the answer is SAT.
 //!
-//! Exit codes: 10 = SAT, 20 = UNSAT, 1 = error (including a failure to write the
-//! proof, which is reported after the answer).
+//! Exit codes: 10 = SAT, 20 = UNSAT, 0 = UNKNOWN (a budget was used up), 1 =
+//! error (including a failure to write the proof, which is reported after the
+//! answer).
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -37,7 +44,7 @@ const LINE_WIDTH: usize = 80;
 const USAGE: &str = "usage: oxisat [OPTIONS] [FILE]
 
 Reads a DIMACS CNF from FILE, or stdin if absent.
-Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 1 = error.
+Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 0 = UNKNOWN (budget used up), 1 = error.
 
 Proof output:
   --proof <path>, --proof=<path>  write a DRAT proof to <path>
@@ -63,7 +70,11 @@ Components (defaults are MiniSat 2.2's):
   -glucose-k=<double> (0, inf) glucose restart factor K (default: 0.8)
   -glucose-r=<double> (0, inf) glucose blocking factor R (default: 1.4)
   -reduce-first=<int32> [1, imax] lbd: conflicts before the first reduction (default: 2000)
-  -reduce-inc=<int32> [0, imax]   lbd: interval growth in conflicts (default: 300)";
+  -reduce-inc=<int32> [0, imax]   lbd: interval growth in conflicts (default: 300)
+
+Limits (not in MiniSat's main; prints s UNKNOWN when one is reached):
+  -conf-budget=<int64> [0, imax] stop after about this many conflicts (default: none)
+  -prop-budget=<int64> [0, imax] stop after about this many propagations (default: none)";
 
 /// The decision heuristic chosen with `-branch`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -115,6 +126,19 @@ impl Components {
     }
 }
 
+/// The search limits chosen with `-conf-budget` and `-prop-budget`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Budgets {
+    conflicts: Option<u64>,
+    propagations: Option<u64>,
+}
+
+impl Budgets {
+    fn any(&self) -> bool {
+        self.conflicts.is_some() || self.propagations.is_some()
+    }
+}
+
 /// The proof options: the path and the format.
 #[derive(Debug, Default, PartialEq)]
 struct ProofOptions {
@@ -162,9 +186,10 @@ fn parse_proof_options(args: &[String]) -> Result<(ProofOptions, Vec<String>), S
 }
 
 /// Parses MiniSat-style options; returns the options and the remaining arguments.
-fn parse_options(args: &[String]) -> Result<(SolverOptions, Components, Vec<String>), String> {
+fn parse_options(args: &[String]) -> Result<(SolverOptions, Components, Budgets, Vec<String>), String> {
     let mut o = SolverOptions::default();
     let mut comp = Components::default();
+    let mut budgets = Budgets::default();
     let mut rest = Vec::new();
     for a in args {
         let Some(body) = a.strip_prefix('-').filter(|b| !b.is_empty()) else {
@@ -198,6 +223,13 @@ fn parse_options(args: &[String]) -> Result<(SolverOptions, Components, Vec<Stri
             } else {
                 Err(format!("value out of range in {a}"))
             }
+        };
+        let int64 = || -> Result<u64, String> {
+            let v: i64 = value
+                .ok_or_else(|| format!("option -{name} needs a value"))?
+                .parse()
+                .map_err(|_| format!("invalid value in {a}"))?;
+            u64::try_from(v).map_err(|_| format!("value out of range in {a}"))
         };
         let choice = || value.ok_or_else(|| format!("option -{name} needs a value"));
         let flag = |on: bool| {
@@ -246,10 +278,12 @@ fn parse_options(args: &[String]) -> Result<(SolverOptions, Components, Vec<Stri
             "glucose-r" => o.glucose_r = double(0.0, false, f64::INFINITY, false)?,
             "reduce-first" => o.reduce_first = int(1, i32::MAX)? as u64,
             "reduce-inc" => o.reduce_inc = int(0, i32::MAX)? as u64,
+            "conf-budget" => budgets.conflicts = Some(int64()?),
+            "prop-budget" => budgets.propagations = Some(int64()?),
             _ => return Err(format!("unknown option {a}")),
         }
     }
-    Ok((o, comp, rest))
+    Ok((o, comp, budgets, rest))
 }
 
 fn main() -> ExitCode {
@@ -258,7 +292,8 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let (proof_opts, opts, comp, args) = match parse_proof_options(&args).and_then(|(p, rest)| parse_options(&rest).map(|(o, c, a)| (p, o, c, a))) {
+    let parsed = parse_proof_options(&args).and_then(|(p, rest)| parse_options(&rest).map(|(o, c, b, a)| (p, o, c, b, a)));
+    let (proof_opts, opts, comp, budgets, args) = match parsed {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}\n{USAGE}");
@@ -309,6 +344,7 @@ fn main() -> ExitCode {
         parse_secs: parse_time.as_secs_f64(),
         opts,
         comp,
+        budgets,
     };
     let code = match run(input, proof, &mut out) {
         Ok(code) => code,
@@ -332,6 +368,7 @@ struct Input<'a> {
     parse_secs: f64,
     opts: SolverOptions,
     comp: Components,
+    budgets: Budgets,
 }
 
 /// Picks the monomorphised solver for the component choice.
@@ -360,6 +397,7 @@ fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
         parse_secs,
         opts,
         comp,
+        budgets,
     } = input;
     for w in warnings {
         writeln!(out, "c warning: {w}")?;
@@ -386,9 +424,18 @@ fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
     }
 
     // Main.cc then calls `simplify()` and reports UNSAT ("Solved by unit
-    // propagation") if it fails, before calling `solveLimited`.
+    // propagation") if it fails, before calling `solveLimited`. Without a budget
+    // the search is `solve`; with one, `solve_limited` (`None` = UNKNOWN).
     let solve_start = Instant::now();
-    let result = if solver.simplify() { solver.solve() } else { SolveResult::Unsat };
+    let result = if !solver.simplify() {
+        Some(SolveResult::Unsat)
+    } else if budgets.any() {
+        solver.set_conflict_budget(budgets.conflicts);
+        solver.set_propagation_budget(budgets.propagations);
+        solver.solve_limited(&[])
+    } else {
+        Some(solver.solve())
+    };
     let solve_secs = solve_start.elapsed().as_secs_f64();
     // Flush and close the proof before reporting; a write error is reported
     // after the answer (exit code 1).
@@ -412,7 +459,7 @@ fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
     writeln!(out, "c solve time:   {solve_secs:.6} s")?;
 
     match result {
-        SolveResult::Sat => {
+        Some(SolveResult::Sat) => {
             // Variables declared in the header but never used are unknown to the
             // solver (as in MiniSat); they are reported false.
             let mut model: Vec<bool> = solver.model().iter().map(|&v| v == LBool::True).collect();
@@ -423,10 +470,15 @@ fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(
             writeln!(out, "s SATISFIABLE")?;
             write_model(out, &model)?;
         }
-        SolveResult::Unsat => writeln!(out, "s UNSATISFIABLE")?,
+        Some(SolveResult::Unsat) => writeln!(out, "s UNSATISFIABLE")?,
+        None => writeln!(out, "s UNKNOWN")?,
     }
     proof_result.map_err(|e| io::Error::new(e.kind(), format!("writing the proof failed: {e}")))?;
-    Ok(if result == SolveResult::Sat { 10 } else { 20 })
+    Ok(match result {
+        Some(SolveResult::Sat) => 10,
+        Some(SolveResult::Unsat) => 20,
+        None => 0,
+    })
 }
 
 /// Writes `v` lines no wider than about [`LINE_WIDTH`] characters, ending with `0`.

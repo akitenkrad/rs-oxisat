@@ -48,6 +48,8 @@ use crate::reduction::{ActivityReduction, ReductionPolicy};
 use crate::restart::{Luby, RestartPolicy};
 use crate::sort::sort_by_lt;
 use crate::types::{LBool, Lit, Var};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The outcome of [`Solver::solve`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +113,7 @@ pub struct Stats {
     /// [`Solver`] only: number of restarts, i.e. calls to `search` that hit their
     /// conflict budget and returned undecided. (MiniSat's `starts` counts calls to
     /// `search`, which is `restarts + 1` per decided `solve`.)
+    /// A search stopped by a limit of [`Solver::solve_limited`] is not a restart.
     pub restarts: u64,
     /// [`Solver`] only: number of `reduce_db` calls.
     pub reduce_dbs: u64,
@@ -271,6 +274,47 @@ pub fn luby(y: f64, mut x: i32) -> f64 {
     }
     // C's `pow(double, double)`.
     y.powf(seq as f64)
+}
+
+/// A handle that stops a running [`Solver::solve_limited`] from another thread
+/// (MiniSat's `interrupt()` / `clearInterrupt()` on `asynch_interrupt`).
+///
+/// Obtained with [`Solver::interrupt_handle`]; cheap to clone, `Send` and `Sync`.
+/// All handles of one solver share one flag. Once raised, the flag stays raised —
+/// every later [`Solver::solve_limited`] returns `None` at once — until it is
+/// cleared with [`InterruptHandle::clear`] or [`Solver::clear_interrupt`], as in
+/// MiniSat. [`Solver::solve`] and [`Solver::solve_with`] never look at it.
+#[derive(Clone, Debug)]
+pub struct InterruptHandle(Arc<AtomicBool>);
+
+impl InterruptHandle {
+    /// Asks the solver to stop: the running (or next) [`Solver::solve_limited`]
+    /// returns `None` at its next check, which comes after at most one round of
+    /// unit propagation.
+    pub fn interrupt(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Lowers the flag, so that [`Solver::solve_limited`] searches again.
+    pub fn clear(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether the flag is raised.
+    pub fn is_interrupted(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// The interrupt flag of a [`Solver`]. A clone of a solver gets its own flag
+/// (with the same value), so that interrupting one does not stop the other.
+#[derive(Debug, Default)]
+struct InterruptSlot(Arc<AtomicBool>);
+
+impl Clone for InterruptSlot {
+    fn clone(&self) -> Self {
+        InterruptSlot(Arc::new(AtomicBool::new(self.0.load(Ordering::Relaxed))))
+    }
 }
 
 /// The optional proof sink of a [`Solver`]. A clone of a solver has none (a
@@ -444,6 +488,19 @@ pub struct Solver<B: BranchHeuristic = Vsids, R: RestartPolicy = Luby, D: Reduct
     proof: ProofSlot,
     /// The empty clause has been written to the proof.
     proof_empty_written: bool,
+
+    // Resource limits of `solve_limited` (MiniSat's `conflict_budget`,
+    // `propagation_budget`, `asynch_interrupt`).
+    /// Conflicts one [`Solver::solve_limited`] call may spend; `None` = no limit.
+    conflict_budget: Option<u64>,
+    /// Propagations one [`Solver::solve_limited`] call may spend; `None` = no limit.
+    propagation_budget: Option<u64>,
+    /// `stats.conflicts` at which the running `solve_limited` stops (`u64::MAX`: never).
+    conflict_limit: u64,
+    /// `stats.propagations` at which the running `solve_limited` stops (`u64::MAX`: never).
+    propagation_limit: u64,
+    /// Raised by an [`InterruptHandle`].
+    interrupt: InterruptSlot,
 }
 
 impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Default for Solver<B, R, D> {
@@ -572,6 +629,11 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
             trace,
             proof: ProofSlot(None),
             proof_empty_written: false,
+            conflict_budget: None,
+            propagation_budget: None,
+            conflict_limit: u64::MAX,
+            propagation_limit: u64::MAX,
+            interrupt: InterruptSlot::default(),
         }
     }
 
@@ -779,6 +841,26 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     ///   UNSAT): `conflict` is empty, `okay()` becomes `false` and the empty clause
     ///   is written to the proof, as with [`Solver::solve`].
     ///
+    /// This call always decides: it ignores the budgets and the interrupt flag of
+    /// [`Solver::solve_limited`] (and leaves them as they are; MiniSat's `solve`
+    /// clears the budgets with `budgetOff()` instead).
+    ///
+    /// # State carried across calls
+    ///
+    /// As in MiniSat, one solver keeps what it learnt from one call to the next:
+    /// the learnt clauses, the decision heuristic's scores (VSIDS activities and
+    /// their increment), the saved phases, the clause activities and the random
+    /// generator. That usually helps a sequence of related queries. A sequence of
+    /// *independent* queries can suffer instead: the activities of the previous
+    /// queries steer the search of the next one, and a query whose answer is
+    /// `Unsat` can then take orders of magnitude more conflicts than on a new
+    /// solver. In that case call [`Solver::reset_heuristic`] (and, if wanted,
+    /// [`Solver::reset_phases`]) before each query, which keeps the learnt clauses
+    /// but forgets the scores, or build a new solver per query. Even a new solver
+    /// has a heavy tail on hard queries; [`Solver::solve_limited`] stops a call
+    /// after a budget, so that it can be retried (for example after a reset) or
+    /// given up.
+    ///
     /// # Panics
     /// If an assumption refers to a variable not created with [`Solver::new_var`].
     ///
@@ -792,10 +874,150 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// assert_eq!(s.solve_with(&[a.pos_lit()]), SolveResult::Sat);
     /// ```
     pub fn solve_with(&mut self, assumptions: &[Lit]) -> SolveResult {
+        self.solve_internal::<false>(assumptions).expect("a search without limits always decides")
+    }
+
+    /// [`Solver::solve_with`] under the resource limits: the conflict budget
+    /// ([`Solver::set_conflict_budget`]), the propagation budget
+    /// ([`Solver::set_propagation_budget`]) and the interrupt flag
+    /// ([`Solver::interrupt_handle`]). MiniSat's `solveLimited`.
+    ///
+    /// Returns `Some(result)` exactly as `solve_with` would, or `None` if a limit
+    /// stopped the search first (MiniSat's `l_Undef`). After `None`:
+    ///
+    /// - the solver is back at decision level 0 and still [`okay`](Solver::okay);
+    ///   nothing is written to the proof besides the learnt clauses;
+    /// - [`Solver::model`] and [`Solver::conflict`] are empty;
+    /// - the learnt clauses, activities and saved phases are kept, so calling
+    ///   `solve_limited` (or `solve_with`) again goes on from that state — with a
+    ///   fresh budget, a new restart sequence and a new learnt-clause limit, as any
+    ///   call does;
+    /// - [`Solver::stats`] includes the work done before stopping.
+    ///
+    /// The limits are checked where MiniSat checks them: before each decision
+    /// (after unit propagation found no conflict) and after each restart. A
+    /// search can therefore overshoot the conflict budget by the few conflicts it
+    /// meets in a row, and an interrupt takes effect after at most one round of
+    /// propagation. With no budget set and the flag lowered, `solve_limited`
+    /// searches exactly as `solve_with` (same answer, same statistics).
+    ///
+    /// # Panics
+    /// As [`Solver::solve_with`].
+    ///
+    /// ```
+    /// use oxisat::{SolveResult, Solver};
+    /// // The pigeonhole formula PHP(7, 6): UNSAT, and hard enough not to finish in 10 conflicts.
+    /// let (p, h) = (7, 6);
+    /// let mut s = Solver::new();
+    /// let x: Vec<Vec<_>> = (0..p).map(|_| (0..h).map(|_| s.new_var()).collect()).collect();
+    /// for i in 0..p {
+    ///     s.add_clause(&x[i].iter().map(|v| v.pos_lit()).collect::<Vec<_>>());
+    /// }
+    /// for j in 0..h {
+    ///     for i in 0..p {
+    ///         for k in i + 1..p {
+    ///             s.add_clause(&[x[i][j].neg_lit(), x[k][j].neg_lit()]);
+    ///         }
+    ///     }
+    /// }
+    /// s.set_conflict_budget(Some(10));
+    /// assert_eq!(s.solve_limited(&[]), None); // stopped after about 10 conflicts
+    /// assert!(s.okay());
+    /// s.set_conflict_budget(None);
+    /// assert_eq!(s.solve_limited(&[]), Some(SolveResult::Unsat)); // goes on to the end
+    /// ```
+    ///
+    /// A time limit is a thread that raises the interrupt flag:
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use oxisat::Solver;
+    /// let mut s = Solver::new();
+    /// // ... add clauses ...
+    /// let handle = s.interrupt_handle();
+    /// let timer = std::thread::spawn(move || {
+    ///     std::thread::sleep(Duration::from_secs(10));
+    ///     handle.interrupt();
+    /// });
+    /// match s.solve_limited(&[]) {
+    ///     Some(result) => println!("{result:?}"),
+    ///     None => println!("timed out"),
+    /// }
+    /// // The flag stays raised once set: lower it before the next limited call.
+    /// // (A real program would also stop the timer instead of waiting for it.)
+    /// # drop(timer);
+    /// s.clear_interrupt();
+    /// ```
+    pub fn solve_limited(&mut self, assumptions: &[Lit]) -> Option<SolveResult> {
+        self.conflict_limit = self.conflict_budget.map_or(u64::MAX, |b| self.stats.conflicts.saturating_add(b));
+        self.propagation_limit = self.propagation_budget.map_or(u64::MAX, |b| self.stats.propagations.saturating_add(b));
+        self.solve_internal::<true>(assumptions)
+    }
+
+    /// Sets the number of conflicts that each later [`Solver::solve_limited`] call
+    /// may spend, counted from the start of that call; `None` removes the limit.
+    ///
+    /// MiniSat's `setConfBudget(x)` stores `conflicts + x` at the time it is
+    /// called, so its budget is shared by the `solveLimited` calls that follow
+    /// until it is set again. Here every call gets the whole budget, which is the
+    /// same as MiniSat when the budget is set right before each call (the usual
+    /// pattern), and lets a stopped search be resumed by simply calling again.
+    pub fn set_conflict_budget(&mut self, budget: Option<u64>) {
+        self.conflict_budget = budget;
+    }
+
+    /// Sets the number of propagations (as counted by
+    /// [`Stats::propagations`]) that each later [`Solver::solve_limited`] call may
+    /// spend, counted from the start of that call; `None` removes the limit.
+    /// MiniSat's `setPropBudget`, with the per-call meaning of
+    /// [`Solver::set_conflict_budget`].
+    pub fn set_propagation_budget(&mut self, budget: Option<u64>) {
+        self.propagation_budget = budget;
+    }
+
+    /// Removes both budgets (MiniSat's `budgetOff()`). The interrupt flag is not
+    /// touched.
+    pub fn budget_off(&mut self) {
+        self.conflict_budget = None;
+        self.propagation_budget = None;
+    }
+
+    /// The conflict budget per [`Solver::solve_limited`] call.
+    pub fn conflict_budget(&self) -> Option<u64> {
+        self.conflict_budget
+    }
+
+    /// The propagation budget per [`Solver::solve_limited`] call.
+    pub fn propagation_budget(&self) -> Option<u64> {
+        self.propagation_budget
+    }
+
+    /// A handle to this solver's interrupt flag, for stopping
+    /// [`Solver::solve_limited`] from another thread (MiniSat's `interrupt()`).
+    /// See [`InterruptHandle`].
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        InterruptHandle(Arc::clone(&self.interrupt.0))
+    }
+
+    /// Lowers the interrupt flag (MiniSat's `clearInterrupt()`).
+    pub fn clear_interrupt(&self) {
+        self.interrupt.0.store(false, Ordering::Relaxed);
+    }
+
+    /// MiniSat's `withinBudget()`.
+    #[inline]
+    fn within_budget(&self) -> bool {
+        !self.interrupt.0.load(Ordering::Relaxed) && self.stats.conflicts < self.conflict_limit && self.stats.propagations < self.propagation_limit
+    }
+
+    /// MiniSat's `solve_()`. With `LIMITED`, stops (returning `None`) when
+    /// [`Solver::within_budget`] fails; without, never returns `None`, and the
+    /// search does not test the limits at all.
+    fn solve_internal<const LIMITED: bool>(&mut self, assumptions: &[Lit]) -> Option<SolveResult> {
         self.model.clear();
         self.conflict.clear();
         if !self.ok {
-            return SolveResult::Unsat;
+            return Some(SolveResult::Unsat);
         }
         for l in assumptions {
             assert!(l.var().index() < self.num_vars(), "assumption {l} uses an undeclared variable");
@@ -807,9 +1029,13 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
         self.restart.solve_start();
         let status = loop {
             self.restart.search_start();
-            match self.search() {
-                Some(s) => break s,
+            match self.search::<LIMITED>() {
+                Some(s) => break Some(s),
                 None => {
+                    // MiniSat: `if (!withinBudget()) break;` before counting the restart.
+                    if LIMITED && !self.within_budget() {
+                        break None;
+                    }
                     self.restart.on_restart();
                     self.stats.restarts += 1;
                     if self.trace {
@@ -824,7 +1050,8 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
         // MiniSat: `if (status == l_False && conflict.size() == 0) ok = false;` An
         // UNSAT answer that depends on the assumptions leaves the solver usable,
         // and is not a refutation of the clause set, so no empty clause is written.
-        if status == SolveResult::Unsat && self.conflict.is_empty() {
+        // A stopped search (`None`) changes neither.
+        if status == Some(SolveResult::Unsat) && self.conflict.is_empty() {
             self.ok = false;
             self.proof_empty_clause();
         }
@@ -833,6 +1060,41 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
             let _ = p.flush();
         }
         status
+    }
+
+    /// Forgets the decision heuristic's scores, so that the next search branches
+    /// as a new solver with the same clauses would. Not in MiniSat.
+    ///
+    /// The heuristic is put back into the state it has in a new solver
+    /// ([`BranchHeuristic::reset`]; with [`Vsids`]: every activity 0, or the same
+    /// random initial value as a new solver with
+    /// [`rnd_init_act`](SolverOptions::rnd_init_act), and the increment back to 1;
+    /// with [`Vmtf`](crate::Vmtf): the creation order), and the random generator is
+    /// reseeded with [`SolverOptions::random_seed`] before that, so that the
+    /// random initial activities and the random decisions that follow are those of
+    /// a new solver too.
+    ///
+    /// The learnt clauses, the clause activities, the saved phases (see
+    /// [`Solver::reset_phases`]) and the statistics are kept. With the saved phases
+    /// also reset and no learnt clauses, the next search makes the same decisions
+    /// and conflicts as a new solver, provided the clauses are in the same state —
+    /// earlier propagation reorders literals and watches, which can change the
+    /// order in which implications are found. See [`Solver::solve_with`] for when
+    /// this helps.
+    ///
+    /// # Panics
+    /// If called above decision level 0 (never the case between calls).
+    pub fn reset_heuristic(&mut self) {
+        assert_eq!(self.decision_level(), 0, "reset_heuristic must be called at decision level 0");
+        self.random_seed = self.opts.random_seed;
+        self.branch.reset(&self.assigns, &self.decision, &mut self.random_seed);
+    }
+
+    /// Sets every saved phase back to its initial value (`true`, i.e. branch on the
+    /// negative literal first, MiniSat's default), as in a new solver. Not in
+    /// MiniSat. See [`Solver::reset_heuristic`].
+    pub fn reset_phases(&mut self) {
+        self.polarity.fill(true);
     }
 
     /// After a [`Solver::solve_with`] that returned `Unsat` because of the
@@ -1654,7 +1916,11 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
     /// policy asks for a restart (`None`; with [`Luby`], when `nof_conflicts`
     /// conflicts have happened in this call). Fills `model` on SAT; on a restart
     /// returns at level 0.
-    fn search(&mut self) -> Option<SolveResult> {
+    ///
+    /// With `LIMITED` (from [`Solver::solve_limited`]) it also returns `None`, at
+    /// level 0, when [`Solver::within_budget`] fails at the same point (MiniSat's
+    /// `nof_conflicts >= 0 && conflictC >= nof_conflicts || !withinBudget()`).
+    fn search<const LIMITED: bool>(&mut self) -> Option<SolveResult> {
         debug_assert!(self.ok);
         loop {
             if let Some(confl) = self.propagate() {
@@ -1707,8 +1973,9 @@ impl<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy> Solver<B, R, D> {
                 self.restart.on_conflict(lbd, trail_len, self.stats.conflicts);
             } else {
                 // NO CONFLICT
-                if self.restart.should_restart() {
-                    // The restart policy asks for a restart (Luby: the conflict budget is used up).
+                if self.restart.should_restart() || (LIMITED && !self.within_budget()) {
+                    // The restart policy asks for a restart (Luby: the conflict budget is
+                    // used up), or a limit of `solve_limited` is reached.
                     self.cancel_until(0);
                     return None;
                 }

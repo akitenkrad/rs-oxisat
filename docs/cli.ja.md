@@ -16,7 +16,7 @@ oxisat [OPTIONS] [FILE]
 usage: oxisat [OPTIONS] [FILE]
 
 Reads a DIMACS CNF from FILE, or stdin if absent.
-Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 1 = error.
+Exit code: 10 = SATISFIABLE, 20 = UNSATISFIABLE, 0 = UNKNOWN (budget used up), 1 = error.
 
 Proof output:
   --proof <path>, --proof=<path>  write a DRAT proof to <path>
@@ -43,6 +43,10 @@ Components (defaults are MiniSat 2.2's):
   -glucose-r=<double> (0, inf) glucose blocking factor R (default: 1.4)
   -reduce-first=<int32> [1, imax] lbd: conflicts before the first reduction (default: 2000)
   -reduce-inc=<int32> [0, imax]   lbd: interval growth in conflicts (default: 300)
+
+Limits (not in MiniSat's main; prints s UNKNOWN when one is reached):
+  -conf-budget=<int64> [0, imax] stop after about this many conflicts (default: none)
+  -prop-budget=<int64> [0, imax] stop after about this many propagations (default: none)
 ```
 
 ## 入力
@@ -89,6 +93,10 @@ MiniSat の `core/Main.cc` と同じく，変数はそれまでに現れた最�
 | `-reduce-inc` | `-reduce=lbd`: 削減の間隔の増分（衝突数） | 300 |
 
 既定のコンポーネントはこれらの定数を読みません．8 通りの組み合わせは，それぞれ別々にコンパイル（単相化）されたソルバーです．
+
+## 制限
+
+`-conf-budget=<n>` と `-prop-budget=<n>` は，およそ `n` 回の衝突，または `n` 回の伝播で探索を止めます（ライブラリの `solve_limited` と `set_conflict_budget`／`set_propagation_budget`．[library.ja.md](library.ja.md#予算つきで解く) を参照）．制限は各決定の前に確かめるので，衝突数の予算を数回分超えることがあります．制限に達したときは，いつもどおり統計を出力した後に `s UNKNOWN` を出力し，終了コードは 0 です．これは MiniSat の `main` が答えの定まらないときにすることと同じです．MiniSat の `main` にはこのオプションはありません（`-cpu-lim` と `-mem-lim` があります）．指定しなければ探索はこれまでどおりの `solve` です．
 
 ## 証明のオプション
 
@@ -138,6 +146,7 @@ v -1 2 -3 0
 | `c gcs` | 節アリーナのガベージコレクションの回数 |
 | `s SATISFIABLE` と `v ... 0` | モデル．1 行約 80 文字で，`0` で終わる |
 | `s UNSATISFIABLE` | モデルが存在しない |
+| `s UNKNOWN` | 先に制限（`-conf-budget`，`-prop-budget`）に達した |
 
 モデルはすべて，出力する前に入力に対して検査されます．
 
@@ -147,6 +156,7 @@ v -1 2 -3 0
 |---|---|
 | 10 | SATISFIABLE |
 | 20 | UNSATISFIABLE |
+| 0 | UNKNOWN: 制限に達した |
 | 1 | エラー: 不正なオプション，読めない・形式の誤った入力，証明の書き込みの失敗（答えの後に報告） |
 
 `-h` / `--help` は 0 で終了します．

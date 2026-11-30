@@ -19,6 +19,8 @@ cargo clippy --all-targets -- -D warnings
 | `tests/stress.rs` | リスタート，削減，単純化，ガベージコレクションが絶えず起きるオプションで解き，答えを基準 DPLL と splr に照らす．これらの処理が実際に走ったことも assert する．デバッグビルドでは，ガベージコレクションのたびに節データベースの不変条件も検査する |
 | `tests/drat.rs` | UNSAT の証明はすべて，テキストとバイナリの両方で，`tests/common` の小さな前向き RUP 検査器で検査する．証明の有無で答えと統計が同じであることを確かめる．drat-trim があれば，一部の証明（と CLI の証明）を drat-trim でも検査する |
 | `tests/components.rs` | 既定以外の 7 つのコンポーネントの組み合わせに，差分・学習節の健全性・ストレス・DRAT の検査を同じように行う |
+| `tests/budget.rs` | `solve_limited`: 衝突数の予算・伝播数の予算・別スレッドからの中断で止まった後も，ソルバーは `okay` のままで，モデルと `conflict` は空，続けて呼べば正しい答えに達する（仮定つきでも）．止まったときに空節は書かれず，後の呼び出しで完了した反駁は RUP 検査器と drat-trim（`DRAT_TRIM`，または `bench/` の下のもの）を通る．制限が無ければ答えと統計が `solve_with` と一致する |
+| `tests/reset.rs` | 何も学習しなかった問い合わせの後に `reset_heuristic` と `reset_phases` を呼ぶと，次の探索は答え・決定・衝突・伝播の回数まで新しいソルバーと一致する．`Vsids` と `Vmtf`，`rnd_init_act` とランダムな決定の有無のそれぞれで確かめ，戻さなければいずれかの場合で食い違うことも確かめる．学習節は残り，`BranchHeuristic::reset` を上書きしないヒューリスティックは状態を保つ |
 | `tests/edge_cases.rs`，`tests/cli.rs` | ソルバーとパーサの境界的な場合，バイナリの出力形式と終了コード |
 
 splr は開発時の依存（dev-dependency）にすぎません．SATLIB のファイルや drat-trim を使うテストは `bench/` の下を探し，なければメッセージを出して飛ばします．

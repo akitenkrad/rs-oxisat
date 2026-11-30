@@ -202,3 +202,41 @@ fn proof_option_errors() {
         assert!(err.contains("error"), "{args:?}: {err}");
     }
 }
+
+/// PHP(p, h) in DIMACS.
+fn pigeonhole_dimacs(p: usize, h: usize) -> String {
+    let x = |i: usize, j: usize| i * h + j + 1;
+    let mut clauses = Vec::new();
+    for i in 0..p {
+        clauses.push((0..h).map(|j| format!("{} ", x(i, j))).collect::<String>() + "0");
+    }
+    for j in 0..h {
+        for i in 0..p {
+            for k in i + 1..p {
+                clauses.push(format!("-{} -{} 0", x(i, j), x(k, j)));
+            }
+        }
+    }
+    format!("p cnf {} {}\n{}\n", p * h, clauses.len(), clauses.join("\n"))
+}
+
+#[test]
+fn budgets_print_unknown_and_exit_0() {
+    let php = pigeonhole_dimacs(8, 7);
+    let (code, out) = run_args(&["-conf-budget=50"], &php);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.lines().any(|l| l == "s UNKNOWN"), "{out}");
+    let conflicts: u64 = out.lines().find_map(|l| l.strip_prefix("c conflicts:")).unwrap().trim().parse().unwrap();
+    assert!((50..60).contains(&conflicts), "{out}");
+
+    let (code, out) = run_args(&["-prop-budget=1000"], &php);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.lines().any(|l| l == "s UNKNOWN"), "{out}");
+
+    // A budget large enough: the answer, as without one.
+    let small = pigeonhole_dimacs(4, 3);
+    let (code, out) = run_args(&["-conf-budget=1000000"], &small);
+    assert_eq!(code, 20, "{out}");
+    let (code, _) = run_args(&["-conf-budget=-1"], &small);
+    assert_eq!(code, 1);
+}
