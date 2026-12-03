@@ -2,8 +2,10 @@
 
 **English** | [日本語](README.ja.md)
 
-oxisat is an unofficial pure-Rust port of the [MiniSat 2.2](http://minisat.se/) CDCL SAT
-solver, written for learning and research. It is not affiliated with the MiniSat authors.
+oxisat is a pure-Rust CDCL SAT solver written for learning and research. Its default
+configuration is an unofficial port of [MiniSat 2.2](http://minisat.se/), and from there the
+solver can be extended: components can be swapped and opt-in features added. It is not
+affiliated with the MiniSat authors.
 With its default configuration it searches exactly as C++ MiniSat 2.2.0: on every
 instance of the SATLIB sets checked, the conflict, decision and propagation counts are
 identical. It writes DRAT proofs of unsatisfiability that drat-trim verifies, or LRAT
